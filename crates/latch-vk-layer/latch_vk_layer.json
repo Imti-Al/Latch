@@ -1,0 +1,14 @@
+{
+  "file_format_version": "1.0.0",
+  "layer": {
+    "name": "VK_LAYER_LATCH_capture",
+    "type": "GLOBAL",
+    "library_path": ".\\latch_vk_layer.dll",
+    "api_version": "1.3.281",
+    "implementation_version": "1",
+    "description": "Latch opt-in Vulkan game capture",
+    "disable_environment": {
+      "DISABLE_LATCH_VULKAN_LAYER": "1"
+    }
+  }
+}

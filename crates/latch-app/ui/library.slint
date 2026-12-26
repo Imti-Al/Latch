@@ -1,0 +1,796 @@
+// The library: its folders, the heading, and the files in five views. What is shown is decided in
+// `folders.rs` and `gallery.rs`.
+import { ListView } from "std-widgets.slint";
+import { Button, Chips, Divider, Dropdown, IconButton, ListRow, MenuEntry, Note, PopupMenu, Press, PreviewMarks, Separator, TextField, Tick, Tile } from "../../latch-shared/ui/controls.slint";
+import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+
+export struct FileRow {
+    name: string, info: string, second: string, third: string,
+    game: string, kind: string, from: string, size: string, created: string, length: string,
+    picture: image, fresh: bool, favourite: bool, busy: bool, screenshot: bool, selected: bool,
+    /// It has no picture that can be shown.
+    blank: bool,
+    /// The recording it was made from is there.
+    origin: bool,
+    /// Of a game: its number of files (of a project: of parts), and whether the user picked its picture.
+    files: string, picked: bool,
+}
+/// A heading with a day, a row of `files` files from `first`, or the space at the end.
+export struct LibraryRow { heading: string, count: string, first: int, files: int }
+export struct FolderEntry { name: string, count: string, fresh: bool, picture: image }
+export struct InfoRow { name: string, value: string }
+
+export global Library {
+    /// All videos, Captures, Edits, Favourites, Screenshots, Projects.
+    in property <[FolderEntry]> folders;
+    in property <[FolderEntry]> games;
+    /// One of them, the games after the folders; -1 is the page with all games.
+    in property <int> folder;
+    out property <bool> games-page: root.folder == -1;
+    out property <bool> projects-page: root.folder == 5;
+    /// The others show games or projects.
+    out property <bool> files-page: !root.games-page && !root.projects-page;
+    in property <bool> games-open: true;
+    in property <string> title;
+    in property <string> summary;
+    in property <bool> loaded;
+    in property <[FileRow]> files;
+    in property <[LibraryRow]> rows;
+    in property <string> empty-title;
+    in property <string> empty-text;
+    /// The folder of the library cannot be read.
+    in property <bool> unreadable;
+    in property <[string]> filters;
+    in property <int> filter;
+    /// "All games" and each of them; empty where it makes no sense.
+    in property <[string]> game-filters;
+    in-out property <int> game-filter;
+    in-out property <string> query;
+    in property <string> query-hint;
+    /// The search field takes the focus whenever this changes.
+    in-out property <int> search-asked;
+    /// By date, large, small, list, details.
+    in property <int> view;
+    in property <[string]> sorts;
+    in-out property <int> sort;
+    in property <bool> descending;
+    in property <string> direction;
+    /// The previews of the view, whole pixels of the screen.
+    in property <int> columns: 1;
+    in property <length> tile;
+    in property <length> gap;
+    in property <length> picture-width;
+    in property <length> picture-height;
+    in property <int> lines: 1;
+    /// Files are ticked with the Select button.
+    in property <bool> ticking;
+    /// Files are selected, either way.
+    in property <bool> selecting;
+    /// The bar with what can be done with the selected files.
+    in property <bool> bar;
+    in property <string> selected-text;
+    in property <int> selected-count;
+    in property <int> selected-videos;
+    /// The preview under the pointer: its file (-1 for none), its picture and how far it has come.
+    in property <int> preview: -1;
+    in property <image> preview-picture;
+    in property <float> preview-share;
+    in property <bool> with-game;
+    in property <bool> with-kind;
+    in property <bool> with-from;
+    in property <bool> with-length;
+    /// Changes with the files, so that those in view ask for their pictures again.
+    in property <int> version;
+    in-out property <length> scroll;
+    /// The file with the keyboard focus or -1. It is asked now and then whether it still exists (`LibraryPage`).
+    in-out property <int> file-focused: -1;
+    /// The file that is to take the focus when `summons` changes.
+    in property <int> wanted;
+    in-out property <bool> wanting;
+    in-out property <int> summons;
+    in-out property <int> asked;
+    /// An arrow key was pressed while no file had the focus; -1 when that is done.
+    in-out property <int> asked-direction: -1;
+    in-out property <bool> answered;
+    callback select-folder(int);
+    callback toggle-games;
+    callback select-game(int);
+    callback search(string);
+    /// A click on a file with Ctrl or Shift held or not.
+    callback click(int, bool, bool);
+    callback tick(bool);
+    callback select-all;
+    callback end-selection;
+    /// The pointer came to a file or left it.
+    callback hover(int, bool);
+    /// An arrow key: from a file (-1 for none) to the left, right, up, down, first or last one. Then the
+    /// heights of a heading and of a row.
+    callback move(int, int, length, length);
+    /// Which files the dialog is about.
+    in-out property <int> dialog;
+    in property <[InfoRow]> info-rows;
+    in property <string> info-path;
+    in property <string> rename-old;
+    in property <string> rename-note;
+    /// What is wrong with what was entered in a dialog.
+    in-out property <string> problem;
+    in property <string> export-title;
+    callback rename(string);
+    callback export-files(string);
+    callback clear-search;
+    callback show-all;
+    callback select-filter(int);
+    callback select-view(int);
+    callback select-sort(int);
+    callback turn;
+    /// A column of the details: name, game, type, length, size, created.
+    callback sort-column(int);
+    /// The space for the files.
+    /// Width and height, and how much of the width the main sidebar takes when it is opened.
+    callback resized(length, length, length);
+    /// A file came into view: load its length and picture.
+    callback need(int);
+    /// The menu of this file opens; `act` with -1 means it from then on, or all selected files if it is one of several.
+    callback menu-for(int);
+    in property <int> menu-count;
+    /// "open", "edit", "export", "favourite", "reveal", "rename", "info", "origin" or "delete"; of a game "open",
+    /// "settings", "picture" or "newest"; of a project "edit", "rename" or "delete". The file -2 stands for the selected ones.
+    callback act(int, string);
+    /// The menu, dialog or player was opened with the keyboard, which goes back to the file afterwards.
+    in-out property <bool> by-key;
+    in-out property <bool> returning;
+}
+
+export component LibrarySidebar inherits VerticalLayout {
+    alignment: start;
+    spacing: 2px;
+    property <[string]> icons: [Icons.all, Icons.capture, Icons.edits, Icons.star, Icons.screenshot, Icons.project];
+    for entry[index] in Library.folders: ListRow {
+        text: entry.name;
+        icon: root.icons[index];
+        detail: entry.count;
+        fresh: entry.fresh;
+        selected: Library.folder == index;
+        clicked => { Library.select-folder(index); }
+    }
+    if Library.games.length > 0: ListRow {
+        text: "Games";
+        icon: Icons.game;
+        detail: Library.games.length;
+        selected: Library.games-page;
+        clicked => { Library.select-folder(-1); }
+        IconButton {
+            x: parent.width - self.width - 30px;
+            width: 24px;
+            height: 24px;
+            text: Library.games-open ? "Hide the games" : "Show the games";
+            icon: Library.games-open ? Icons.down : Icons.right;
+            clicked => { Library.toggle-games(); }
+        }
+    }
+    for entry[index] in Library.games-open ? Library.games : []: ListRow {
+        property <int> place: Library.folders.length + index;
+        text: entry.name;
+        indent: 24px;
+        lead: 17px;
+        detail: entry.count;
+        fresh: entry.fresh;
+        selected: Library.folder == self.place;
+        clicked => { Library.select-folder(self.place); }
+        Rectangle {
+            x: 24px;
+            width: 17px;
+            height: 17px;
+            border-radius: 4px;
+            clip: true;
+            background: Theme.raised;
+            Image { width: 100%; height: 100%; source: entry.picture; image-fit: cover; }
+        }
+    }
+}
+
+component Tools inherits HorizontalLayout {
+    spacing: 4px;
+    alignment: end;
+    Dropdown {
+        width: 118px;
+        accessible-label: "Sort by";
+        model: Library.sorts;
+        current-index <=> Library.sort;
+        selected => { Library.select-sort(self.current-index); }
+    }
+    IconButton { text: Library.direction; icon: Library.descending ? Icons.arrow-down : Icons.arrow-up; clicked => { Library.turn(); } }
+    VerticalLayout {
+        alignment: center;
+        padding-left: 4px;
+        padding-right: 4px;
+        Divider { height: 18px; }
+    }
+    for icon[index] in [Icons.by-date, Icons.large-grid, Icons.small-grid, Icons.list, Icons.details]: IconButton {
+        text: ["By date", "Large previews", "Small previews", "List", "Details"][index];
+        icon: icon;
+        active: Library.view == index;
+        accessible-checkable: true;
+        accessible-checked: self.active;
+        clicked => { Library.select-view(index); }
+    }
+    if Library.files-page: HorizontalLayout {
+        padding-left: 4px;
+        Button { text: "Select"; icon: Icons.select; active: Library.ticking; accessible-checkable: true; accessible-checked: self.active; clicked => { Library.tick(!Library.ticking); } }
+    }
+}
+
+component Filters inherits HorizontalLayout {
+    spacing: 6px;
+    alignment: start;
+    if Library.filters.length > 0: VerticalLayout {
+        alignment: center;
+        Chips { label: "Show"; options: Library.filters; selected: Library.filter; picked(index) => { Library.select-filter(index); } }
+    }
+    if Library.game-filters.length > 0: VerticalLayout {
+        alignment: center;
+        Dropdown {
+            width: 116px;
+            chip: true;
+            accessible-label: "Filter by game";
+            model: Library.game-filters;
+            current-index <=> Library.game-filter;
+            selected => { Library.select-game(self.current-index); }
+        }
+    }
+}
+
+/// What can be done with the selected files.
+component SelectionBar inherits Rectangle {
+    in property <bool> saving;
+    callback lost-focus;
+    /// The button with the keyboard, from 1; 0 for none.
+    in-out property <int> holder;
+    function held(button: int, has: bool) {
+        if (has) { root.holder = button; } else if (root.holder == button) { root.holder = 0; }
+    }
+    background: Theme.surface;
+    Separator { y: 0; }
+    HorizontalLayout {
+        padding: 8px;
+        padding-left: Theme.pad;
+        padding-right: Theme.pad;
+        spacing: 8px;
+        Text { text: Library.selected-text; color: Theme.text; font-size: Theme.font; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        Button { text: "Favourite"; icon: Icons.star; enabled: Library.selected-count > 0; changed has-keyboard => { root.held(1, self.has-keyboard); } clicked => { Library.act(-2, "favourite"); } }
+        Button { text: "Export"; icon: Icons.save; enabled: Library.selected-videos > 0 && !root.saving; changed has-keyboard => { root.held(2, self.has-keyboard); } clicked => { Library.act(-2, "export"); } }
+        Button { text: "Delete"; icon: Icons.delete; enabled: Library.selected-count > 0; changed has-keyboard => { root.held(3, self.has-keyboard); } clicked => { Library.act(-2, "delete"); } }
+        if Library.ticking: Button { text: "Done"; changed has-keyboard => { root.held(4, self.has-keyboard); } clicked => { root.lost-focus(); Library.end-selection(); } }
+        if !Library.ticking: IconButton { text: "Clear selection (Esc)"; accessible-label: "Clear selection"; icon: Icons.close; changed has-keyboard => { root.held(5, self.has-keyboard); } clicked => { root.lost-focus(); Library.end-selection(); } }
+    }
+}
+
+component Cell inherits Text {
+    color: Theme.dim;
+    font-size: Theme.font;
+    vertical-alignment: center;
+    overflow: elide;
+}
+
+component ColumnHead inherits Press {
+    in property <int> column;
+    /// The files are in the order of this column.
+    in property <bool> sorted;
+    in property <bool> right;
+    border-radius: 4px;
+    background: root.hover ? Theme.raised : transparent;
+    clicked => { Library.sort-column(root.column); }
+    HorizontalLayout {
+        alignment: root.right ? end : start;
+        spacing: 4px;
+        Cell { text: root.text; }
+        if root.sorted: VerticalLayout { alignment: center; Icon { width: 12px; height: 12px; path: Library.descending ? Icons.arrow-down : Icons.arrow-up; tint: Theme.dim; } }
+    }
+}
+
+component DayHeading inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> count;
+    padding-top: 2px;
+    padding-bottom: 8px;
+    spacing: 10px;
+    Text { text: root.text; color: Theme.text; font-size: Theme.heading; font-weight: 600; vertical-alignment: bottom; }
+    Text { text: root.count; color: Theme.dim; font-size: Theme.small; vertical-alignment: bottom; horizontal-stretch: 1; }
+}
+
+export component LibraryPage inherits Rectangle {
+    in property <string> note;
+    in property <string> notice;
+    callback lost-focus;
+    /// A file is being saved, and how far it is.
+    in property <bool> saving;
+    in property <float> progress;
+    callback cancel-saving;
+    /// The main sidebar takes this when it is opened. The previews keep their size then.
+    in property <length> spare;
+    property <length> inner: self.width - 2 * Theme.pad;
+    // Beside each other: chips, order and views.
+    property <bool> narrow: Library.filters.length > 0 ? root.inner < 822px : Library.game-filters.length > 0 && root.inner < 560px;
+    property <bool> details: Library.view == 4;
+    property <bool> list: Library.view == 3;
+    /// Room for every column of the details.
+    property <bool> wide: root.inner > 720px;
+    property <string> sort-name: Library.sorts[Library.sort];
+    property <FileRow> menu-file;
+    property <length> tile-height: Library.picture-height + 2px + 17px + name-line.preferred-height + Library.lines * small-line.preferred-height;
+
+    name-line := Text { visible: false; text: "Ag"; font-size: Theme.font; font-weight: 600; accessible-role: none; }
+    small-line := Text { visible: false; text: "Ag"; font-size: Theme.small; accessible-role: none; }
+
+    // Longer lines are hard to follow.
+    property <length> line: min(root.inner, root.details ? 1300px : 1100px);
+
+    // A row that is replaced or scrolled away takes the focus with it, and the keys of the window would be dead.
+    property <bool> checking;
+    property <bool> waiting;
+    property <int> version: Library.version;
+    property <length> scroll: Library.scroll;
+    function check-focus() { if (Library.file-focused >= 0) { root.checking = true; } }
+    changed version => { root.check-focus(); }
+    changed scroll => { root.check-focus(); }
+    Timer {
+        interval: 100ms;
+        running: root.checking;
+        triggered => {
+            if (!root.waiting) {
+                Library.answered = false;
+                Library.asked += 1;
+            } else if (!Library.answered) {
+                Library.file-focused = -1;
+                root.lost-focus();
+            }
+            root.checking = !root.waiting;
+            root.waiting = root.checking;
+        }
+    }
+
+    function open-menu(index: int, x: length, y: length) {
+        root.menu-file = Library.files[index];
+        Library.by-key = false;
+        Library.menu-for(index);
+        menu.show-at(x - root.absolute-position.x, y - root.absolute-position.y);
+    }
+    /// The Menu key or Shift+F10 on the file at this place.
+    function open-menu-here(index: int, x: length, y: length) {
+        root.open-menu(index, x + 24px, y + 24px);
+        Library.by-key = true;
+    }
+    pure function asks-menu(event: KeyEvent) -> bool {
+        return event.text == Key.Menu || (event.text == Key.F10 && event.modifiers.shift);
+    }
+    /// What is opened gives the keyboard back to the file.
+    function act-by-key(index: int, action: string) {
+        Library.by-key = true;
+        Library.act(index, action);
+    }
+    /// A click with the mouse or a key; only the player is opened from a file.
+    function click(index: int, keyboard: bool, ctrl: bool, shift: bool) {
+        Library.by-key = keyboard && !ctrl && !shift && !Library.ticking && !Library.games-page;
+        Library.click(index, ctrl, shift);
+    }
+    /// The keys shown in the menu, for the file with the focus.
+    function pressed-key(index: int, event: KeyEvent) -> EventResult {
+        if (event.modifiers.meta) { return reject; }
+        if (event.modifiers.control) {
+            if (event.text != Key.Space || !Library.files-page) { return reject; }
+            if (!event.repeat) { Library.click(index, true, false); }
+            return accept;
+        }
+        if (event.modifiers.alt) {
+            if (event.text != Key.Return || !Library.files-page) { return reject; }
+            root.act-by-key(index, "info");
+            return accept;
+        }
+        if (event.text == Key.LeftArrow) { root.move(index, 0); return accept; }
+        if (event.text == Key.RightArrow) { root.move(index, 1); return accept; }
+        if (event.text == Key.UpArrow) { root.move(index, 2); return accept; }
+        if (event.text == Key.DownArrow) { root.move(index, 3); return accept; }
+        if (event.text == Key.Home) { root.move(index, 4); return accept; }
+        if (event.text == Key.End) { root.move(index, 5); return accept; }
+        // A key that is held must not go on with the next file.
+        if (event.repeat || Library.games-page || Library.ticking) { return reject; }
+        if (event.text == Key.F2) { root.act-by-key(index, "rename"); return accept; }
+        if (event.text == "e" || event.text == "E") { root.act-by-key(index, "edit"); return accept; }
+        if (Library.projects-page && event.text != Key.Delete) { return reject; }
+        if (event.text == "x" || event.text == "X") { root.act-by-key(index, "export"); return accept; }
+        if (event.text == "f" || event.text == "F") { Library.act(index, "favourite"); return accept; }
+        if (event.text == Key.Delete) { root.act-by-key(index, "delete"); return accept; }
+        return reject;
+    }
+
+    function move(index: int, direction: int) { Library.move(index, direction, root.day-height, root.row-height); }
+    /// An arrow key while no file has the focus.
+    property <int> asked-direction: Library.asked-direction;
+    changed asked-direction => {
+        if (root.asked-direction >= 0) {
+            root.move(-1, root.asked-direction);
+            Library.asked-direction = -1;
+        }
+    }
+    pure function stand-in(file: FileRow) -> string { return Library.games-page ? Icons.game : file.screenshot ? Icons.screenshot : Icons.capture; }
+    // Rows that are new hear of a change only after the next round, also when drawing them took longer than that.
+    property <bool> rows-ready;
+    Timer {
+        interval: 10ms;
+        running: Library.returning;
+        triggered => {
+            if (!root.rows-ready) { root.rows-ready = true; return; }
+            root.rows-ready = false;
+            Library.returning = false;
+            root.move(-1, 0);
+        }
+    }
+    property <length> day-height: day-size.preferred-height;
+    property <length> row-height: root.details ? Theme.row : root.list ? Library.picture-height + 12px : root.tile-height + Library.gap;
+    day-size := DayHeading { visible: false; text: "Ag"; count: "Ag"; }
+
+    // The next plain click anywhere ends a selection.
+    TouchArea { clicked => { root.blank(); } }
+    /// The bar goes away with the button that has the keyboard.
+    property <bool> bar: Library.bar;
+    property <int> bar-holder;
+    changed bar => {
+        if (!root.bar && root.bar-holder != 0) { root.lost-focus(); }
+        root.bar-holder = 0;
+    }
+    function blank() { if (Library.selecting && !Library.ticking) { Library.end-selection(); } }
+
+    VerticalLayout {
+        // Placed by hand, so that the rows can depend on the width.
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        padding-left: Theme.pad;
+        padding-top: 12px;
+        spacing: 8px;
+        HorizontalLayout {
+            height: Theme.control;
+            padding-right: Theme.pad;
+            spacing: 10px;
+            Text { text: Library.title; color: Theme.text; font-size: Theme.title; font-weight: 600; vertical-alignment: center; overflow: elide; }
+            Text { text: Library.summary; color: Theme.dim; font-size: Theme.small; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+            TextField {
+                width: clamp(root.inner * 0.3, 120px, 220px);
+                accessible-label: "Search";
+                placeholder-text: Library.query-hint;
+                text <=> Library.query;
+                edited(text) => { Library.search(text); }
+                accepted => { root.move(-1, 4); }
+                property <int> asked: Library.search-asked;
+                changed asked => { self.focus(); }
+            }
+            IconButton { text: "Refresh (F5)"; accessible-label: "Refresh"; icon: Icons.loop; clicked => { root.refresh(); } }
+            IconButton { text: "Open folder"; icon: Icons.folder; clicked => { root.open-folder(); } }
+        }
+        HorizontalLayout {
+            height: Theme.control;
+            padding-right: Theme.pad;
+            Filters { }
+            if !root.narrow: Tools { horizontal-stretch: 1; }
+        }
+        if root.narrow: HorizontalLayout {
+            height: Theme.control;
+            padding-right: Theme.pad;
+            Tools { horizontal-stretch: 1; }
+        }
+        if root.details && Library.rows.length > 0: VerticalLayout {
+            padding-right: root.width - Theme.pad - root.line;
+            HorizontalLayout {
+                height: Theme.row;
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 14px;
+                if Library.ticking: Rectangle { width: 18px; }
+                ColumnHead { text: Library.games-page ? "Game" : "Name"; column: 0; sorted: root.sort-name == "Sort: name"; horizontal-stretch: 1; }
+                if Library.with-game && root.wide: ColumnHead { text: "Game"; column: 1; width: 92px; sorted: root.sort-name == "Sort: game"; }
+                if Library.with-kind && root.wide: ColumnHead { text: "Type"; column: 2; width: 72px; sorted: root.sort-name == "Sort: type"; }
+                if Library.with-from && root.wide: Cell { text: "From"; width: 140px; }
+                if Library.projects-page && root.wide: Cell { text: "Recording"; width: 300px; }
+                if !Library.files-page: Cell { text: Library.games-page ? "Files" : "Parts"; width: 58px; horizontal-alignment: right; }
+                if Library.with-length: ColumnHead { text: "Length"; column: 3; width: 58px; right: true; sorted: root.sort-name == "Sort: length"; }
+                if !Library.projects-page: ColumnHead { text: "Size"; column: 4; width: 58px; right: true; sorted: root.sort-name == "Sort: size"; }
+                ColumnHead { text: Library.games-page ? "Last saved" : Library.projects-page ? "Changed" : "Created"; column: 5; width: 120px; sorted: root.sort-name == "Sort: date"; }
+            }
+            Separator { }
+        }
+        area := Rectangle {
+            vertical-stretch: 1;
+            init => { Library.resized(root.inner, self.height, root.spare); }
+            changed height => { Library.resized(root.inner, self.height, root.spare); }
+            property <length> room: root.inner;
+            changed room => { Library.resized(root.inner, self.height, root.spare); }
+            // Another scale of the screen.
+            property <length> pixel: 1phx;
+            changed pixel => { Library.resized(root.inner, self.height, root.spare); }
+            if Library.rows.length > 0: ListView {
+                // The first line of the table joins its head.
+                y: root.details ? -8px : 0px;
+                height: parent.height - self.y;
+                content-y <=> Library.scroll;
+                for row in Library.rows: Rectangle {
+                    // The bar for the selected files takes the space at the end, so that it never moves the files.
+                    height: row.heading != "" ? root.day-height : row.files > 0 ? root.row-height : Library.bar ? 1px : 47px;
+                    TouchArea { clicked => { root.blank(); } }
+                    if row.heading != "": DayHeading { text: row.heading; count: row.count; }
+                    for place in row.files: Rectangle {
+                        property <int> index: row.first + place;
+                        property <FileRow> file: Library.files[self.index];
+                        property <int> version: Library.version;
+                        x: place * (Library.tile + Library.gap);
+                        y: 0;
+                        width: root.details || root.list ? root.line : Library.tile;
+                        height: root.details || root.list ? parent.height : root.tile-height;
+                        init => { Library.need(self.index); }
+                        changed index => { Library.need(self.index); }
+                        changed version => { Library.need(self.index); }
+                        property <bool> focused;
+                        property <bool> hover;
+                        changed hover => { Library.hover(self.index, self.hover); }
+                        property <int> summons: Library.summons;
+                        property <int> summon;
+                        changed summons => {
+                            if (Library.wanting && Library.wanted == self.index) {
+                                Library.wanting = false;
+                                self.summon += 1;
+                                self.show();
+                            }
+                        }
+                        /// Scrolls just as far as needed.
+                        function show() {
+                            if (self.absolute-position.y < area.absolute-position.y) {
+                                Library.scroll = min(0px, Library.scroll + area.absolute-position.y - self.absolute-position.y + 4px);
+                            } else if (self.absolute-position.y + self.height > area.absolute-position.y + area.height) {
+                                Library.scroll -= self.absolute-position.y + self.height - area.absolute-position.y - area.height + 4px;
+                            }
+                        }
+                        property <int> asked: Library.asked;
+                        changed focused => {
+                            if (self.focused) { Library.file-focused = self.index; } else if (Library.file-focused == self.index) { Library.file-focused = -1; }
+                        }
+                        changed asked => { if (self.focused) { Library.answered = true; } }
+                        if !root.details && !root.list: Tile {
+                            width: 100%;
+                            height: 100%;
+                            text: file.name;
+                            summon: parent.summon;
+                            changed focused => { parent.focused = self.focused; }
+                            changed hover => { parent.hover = self.hover; }
+                            accessible-description: file.info;
+                            info: file.info;
+                            second: file.second;
+                            third: file.third;
+                            picture: Library.preview == index ? Library.preview-picture : file.picture;
+                            progress: Library.preview == index ? Library.preview-share : 0;
+                            selected: file.selected;
+                            selecting: Library.ticking;
+                            instead: file.blank && Library.preview != index ? root.stand-in(file) : "";
+                            picture-width: Library.picture-width;
+                            picture-height: Library.picture-height;
+                            length: file.length;
+                            fresh: file.fresh;
+                            // The folder already says so.
+                            favourite: file.favourite && Library.folder != 3;
+                            clicked => { root.click(index, self.focused, self.ctrl, self.shift); }
+                            context(x, y) => { root.open-menu(index, self.absolute-position.x + x, self.absolute-position.y + y); }
+                            key(event) => {
+                                if (root.asks-menu(event)) { root.open-menu-here(index, self.absolute-position.x, self.absolute-position.y); return accept; }
+                                return root.pressed-key(index, event);
+                            }
+                        }
+                        if root.list: Press {
+                            height: parent.height - 2px;
+                            y: 0;
+                            text: file.name;
+                            summon: parent.summon;
+                            accessible-checkable: Library.ticking || file.selected;
+                            accessible-checked: file.selected;
+                            changed focused => { parent.focused = self.focused; }
+                            accessible-description: file.info;
+                            border-radius: 8px;
+                            border-width: 1px;
+                            border-color: file.selected ? Theme.accent : self.hover ? Theme.line : transparent;
+                            background: file.selected ? Theme.soft : self.hover ? Theme.surface : transparent;
+                            clicked => { root.click(index, self.focused, self.ctrl, self.shift); }
+                            context(x, y) => { root.open-menu(index, self.absolute-position.x + x, self.absolute-position.y + y); }
+                            key(event) => {
+                                if (root.asks-menu(event)) { root.open-menu-here(index, self.absolute-position.x, self.absolute-position.y); return accept; }
+                                return root.pressed-key(index, event);
+                            }
+                            Rectangle {
+                                x: 5px;
+                                width: Library.picture-width;
+                                height: Library.picture-height;
+                                border-radius: 5px;
+                                clip: true;
+                                background: #000000;
+                                Image { width: 100%; height: 100%; source: file.picture; image-fit: contain; }
+                                if file.blank: Icon { path: root.stand-in(file); tint: Theme.faint; }
+                                PreviewMarks { length: file.length; fresh: file.fresh && !Library.ticking; favourite: file.favourite && Library.folder != 3; }
+                                if Library.ticking: Tick { x: 8px; y: 8px; on: file.selected; }
+                            }
+                            HorizontalLayout {
+                                x: Library.picture-width + 17px;
+                                width: parent.width - self.x - 12px;
+                                spacing: 12px;
+                                VerticalLayout {
+                                    alignment: center;
+                                    horizontal-stretch: 1;
+                                    Text { text: file.name; color: Theme.text; font-size: Theme.font; font-weight: 600; overflow: elide; }
+                                    Text { text: file.info; color: Theme.dim; font-size: Theme.small; overflow: elide; }
+                                }
+                                Cell { text: file.created; }
+                            }
+                        }
+                        if root.details: Press {
+                            text: file.name;
+                            summon: parent.summon;
+                            accessible-checkable: Library.ticking || file.selected;
+                            accessible-checked: file.selected;
+                            changed focused => { parent.focused = self.focused; }
+                            accessible-description: file.info;
+                            border-radius: 4px;
+                            border-width: file.selected ? 1px : 0px;
+                            border-color: Theme.accent;
+                            background: file.selected ? Theme.soft : self.hover ? Theme.surface : transparent;
+                            clicked => { root.click(index, self.focused, self.ctrl, self.shift); }
+                            context(x, y) => { root.open-menu(index, self.absolute-position.x + x, self.absolute-position.y + y); }
+                            key(event) => {
+                                if (root.asks-menu(event)) { root.open-menu-here(index, self.absolute-position.x, self.absolute-position.y); return accept; }
+                                return root.pressed-key(index, event);
+                            }
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                spacing: 14px;
+                                if Library.ticking: VerticalLayout { alignment: center; Tick { plain: true; on: file.selected; } }
+                                Cell { text: file.name; color: Theme.text; horizontal-stretch: 1; }
+                                if Library.with-game && root.wide: Cell { text: file.game; width: 92px; }
+                                if Library.with-kind && root.wide: Cell { text: file.kind; width: 72px; }
+                                if Library.with-from && root.wide: Cell { text: file.from; width: 140px; }
+                                if Library.projects-page && root.wide: Cell { text: file.from; width: 300px; }
+                                if !Library.files-page: Cell { text: file.files; width: 58px; horizontal-alignment: right; }
+                                if Library.with-length: Cell { text: file.length; width: 58px; horizontal-alignment: right; }
+                                if !Library.projects-page: Cell { text: file.size; width: 58px; horizontal-alignment: right; }
+                                Cell { text: file.created; width: 120px; }
+                            }
+                        }
+                    }
+                }
+            }
+            if Library.rows.length == 0: VerticalLayout {
+                alignment: center;
+                spacing: 8px;
+                padding-right: Theme.pad;
+                Text { text: Library.loaded ? Library.empty-title : "Loading..."; color: Theme.text; font-size: Theme.heading; font-weight: 600; horizontal-alignment: center; }
+                if Library.loaded && Library.empty-text != "": Text { text: Library.empty-text; color: Theme.dim; font-size: Theme.font; horizontal-alignment: center; wrap: word-wrap; min-width: 0px; }
+                if Library.loaded: HorizontalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    if Library.unreadable: Button { text: "Try again"; clicked => { root.lost-focus(); root.refresh(); } }
+                    if Library.unreadable: Button { text: "Storage settings"; clicked => { root.open-storage(); } }
+                    if !Library.unreadable && Library.query != "": Button { text: "Clear search"; clicked => { root.lost-focus(); Library.clear-search(); } }
+                    if !Library.unreadable && (Library.filter != 0 || Library.game-filter > 0): Button { text: "Show all"; clicked => { root.lost-focus(); Library.show-all(); } }
+                }
+            }
+        }
+        if root.note != "" || root.notice != "": VerticalLayout {
+            padding-right: Theme.pad;
+            padding-bottom: 10px;
+            if root.note != "": Note { text: root.note; }
+            if root.notice != "": Note { text: root.notice; warn: true; }
+        }
+        if root.saving: HorizontalLayout {
+            height: 40px;
+            padding-right: Theme.pad;
+            padding-bottom: 10px;
+            spacing: 10px;
+            Text { text: "Saving"; color: Theme.text; font-size: Theme.font; vertical-alignment: center; }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 5px;
+                    border-radius: 2.5px;
+                    clip: true;
+                    background: Theme.raised;
+                    Rectangle { x: 0; width: parent.width * clamp(root.progress, 0, 1); background: Theme.accent; }
+                }
+            }
+            Button { text: "Cancel"; accessible-label: "Cancel saving"; clicked => { root.cancel-saving(); } }
+        }
+        if Library.bar: Rectangle {
+            height: 39px;
+            // Over the padding of the page and the spacing before it.
+            SelectionBar {
+                x: -Theme.pad;
+                y: -8px;
+                width: root.width;
+                height: 47px;
+                saving: root.saving;
+                holder <=> root.bar-holder;
+                lost-focus => { root.lost-focus(); }
+            }
+        }
+    }
+    callback refresh;
+    callback open-folder;
+    callback open-storage;
+
+    // A file being written can only be shown.
+    property <[MenuEntry]> entries: Library.games-page ? (root.menu-file.picked ? [
+        { text: "Open", icon: Icons.right },
+        { text: "Capture settings", icon: Icons.settings },
+        { text: "Choose picture...", icon: Icons.screenshot },
+        { text: "Use the newest preview", icon: Icons.loop },
+    ] : [
+        { text: "Open", icon: Icons.right },
+        { text: "Capture settings", icon: Icons.settings },
+        { text: "Choose picture...", icon: Icons.screenshot },
+    ]) : Library.projects-page ? [
+        { text: "Open", icon: Icons.edits, keys: "Enter" },
+        { text: "Rename", icon: Icons.rename, keys: "F2" },
+        { text: "Delete project", icon: Icons.delete, keys: "Del", line: true },
+    ] : Library.menu-count > 1 ? [
+        { text: "Favourite", icon: Icons.star, keys: "F" },
+        { text: "Export...", icon: Icons.save, keys: "X" },
+        { text: "Delete", icon: Icons.delete, keys: "Del", line: true },
+    ] : root.menu-file.busy ? [
+        { text: "Show in folder", icon: Icons.folder },
+    ] : root.menu-file.screenshot ? [
+        { text: "Open", icon: Icons.play, keys: "Enter" },
+        { text: root.menu-file.favourite ? "Remove from favourites" : "Favourite", icon: Icons.star, keys: "F", line: true },
+        { text: "Rename", icon: Icons.rename, keys: "F2" },
+        { text: "Show in folder", icon: Icons.folder },
+        { text: "Info", icon: Icons.info, keys: "Alt+Enter" },
+        { text: "Delete", icon: Icons.delete, keys: "Del", line: true },
+    ] : root.menu-file.origin ? [
+        { text: "Play", icon: Icons.play, keys: "Enter" },
+        { text: "Edit", icon: Icons.edits, keys: "E" },
+        { text: "Export...", icon: Icons.save, keys: "X" },
+        { text: "Open the recording", icon: Icons.capture },
+        { text: root.menu-file.favourite ? "Remove from favourites" : "Favourite", icon: Icons.star, keys: "F", line: true },
+        { text: "Rename", icon: Icons.rename, keys: "F2" },
+        { text: "Show in folder", icon: Icons.folder },
+        { text: "Info", icon: Icons.info, keys: "Alt+Enter" },
+        { text: "Delete", icon: Icons.delete, keys: "Del", line: true },
+    ] : [
+        { text: "Play", icon: Icons.play, keys: "Enter" },
+        { text: "Edit", icon: Icons.edits, keys: "E" },
+        { text: "Export...", icon: Icons.save, keys: "X" },
+        { text: root.menu-file.favourite ? "Remove from favourites" : "Favourite", icon: Icons.star, keys: "F", line: true },
+        { text: "Rename", icon: Icons.rename, keys: "F2" },
+        { text: "Show in folder", icon: Icons.folder },
+        { text: "Info", icon: Icons.info, keys: "Alt+Enter" },
+        { text: "Delete", icon: Icons.delete, keys: "Del", line: true },
+    ];
+    menu := PopupMenu {
+        title: Library.menu-count > 1 ? Library.menu-count + " files" : "";
+        entries: root.entries;
+        picked(index) => {
+            root.lost-focus();
+            // A question gives it back itself.
+            Library.returning = Library.by-key && (root.entries[index].icon == Icons.star || root.entries[index].icon == Icons.folder
+                || root.entries[index].icon == Icons.loop || root.entries[index].icon == Icons.screenshot);
+            if (Library.returning) { Library.by-key = false; }
+            Library.act(-1, root.entries[index].icon == Icons.play ? "open"
+                : root.entries[index].icon == Icons.edits ? "edit"
+                : root.entries[index].icon == Icons.save ? "export"
+                : root.entries[index].icon == Icons.star ? "favourite"
+                : root.entries[index].icon == Icons.folder ? "reveal"
+                : root.entries[index].icon == Icons.rename ? "rename"
+                : root.entries[index].icon == Icons.info ? "info"
+                : root.entries[index].icon == Icons.capture ? "origin"
+                : root.entries[index].icon == Icons.right ? "open"
+                : root.entries[index].icon == Icons.settings ? "settings"
+                : root.entries[index].icon == Icons.screenshot ? "picture"
+                : root.entries[index].icon == Icons.loop ? "newest" : "delete");
+        }
+    }
+}

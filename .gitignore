@@ -1,0 +1,10 @@
+target/
+dist/
+.tooling/
+third_party/
+*.mkv
+*.mp4
+artifacts/
+config.json
+*.log
+__pycache__/

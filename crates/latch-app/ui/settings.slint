@@ -1,0 +1,1062 @@
+// The settings: a page per area, their list in the second column, and a search over all of them. Every change
+// is stored at once; `settings.rs` does that and fills `Settings`.
+import { ScrollView } from "std-widgets.slint";
+import { Button, Card, Chip, Chips, Dropdown, Heading, ListRow, Note, Press, Separator, SettingRow, Switch, TextField } from "../../latch-shared/ui/controls.slint";
+import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+
+/// A number with a few fixed choices: the one that is set (-1 for another number) and the number itself.
+export struct NumberSetting { options: [string], selected: int, value: string }
+export struct GameRow { name: string, exe: string, detail: string }
+/// The choices of a game's own settings; 0 follows the general setting.
+export struct GameSettings { auto-capture: int, capture: int, system-audio: int, microphone: int, audio-tracks: int }
+/// The general settings these follow, for "Default (...)".
+export struct GameDefaults { auto-capture: string, system-audio: string, microphone: string, audio-tracks: string }
+/// A setting the search has found; `key` names its row.
+export struct FoundSetting { page: int, key: string, name: string, explanation: string, place: string }
+
+export global Settings {
+    in property <bool> online;
+    in property <bool> starting;
+    in property <bool> loaded;
+    out property <bool> editable: root.online && root.loaded;
+    callback start-engine;
+    /// The page has little room: broad controls go below their name.
+    in-out property <bool> narrow;
+    /// The keyboard goes back to the window whenever this changes.
+    in-out property <int> focus-asked;
+
+    in-out property <string> query;
+    /// The search field takes the focus whenever this changes.
+    in-out property <int> search-asked;
+    in property <[FoundSetting]> results;
+    callback search(string);
+    callback open-result(int);
+    /// The row that was opened from the search, and where it is in the window.
+    in property <string> found;
+    in-out property <length> found-y;
+    in-out property <length> found-height;
+    in-out property <int> found-shown;
+
+    /// Order of `Field` in settings.rs; the last field is a text.
+    in property <[NumberSetting]> numbers;
+    /// Notes what is typed and answers what is wrong with it.
+    callback typed(int, string) -> string;
+    /// Stores what was typed; the storage limit only when it is confirmed.
+    callback commit;
+    callback confirm;
+    callback pick-number(int, int);
+    /// Order of `set_flag` in settings.rs.
+    callback set-flag(int, bool);
+
+    /// By page number: something on the page differs from the defaults. Entry 5 is the open game.
+    in property <[bool]> resettable;
+    /// Resets the open page, after a question where one is needed.
+    callback ask-reset;
+    /// A question is open; `answer` closes it, and `true` does what it asks.
+    in property <bool> asking;
+    in property <string> question;
+    in property <string> question-detail;
+    in property <string> question-yes;
+    callback answer(bool);
+    /// Number rows drop "Other..." and what was typed whenever this changes.
+    in-out property <int> resets;
+
+    in property <string> per-hour;
+    in property <string> memory-needed;
+    in property <string> memory-warning;
+    in property <bool> recording-includes-replay;
+    /// 0 fullscreen, 1 window, 2 the app in front, 3 display
+    in property <int> mode;
+    in property <[string]> targets;
+    in-out property <int> target;
+    in property <string> target-warning;
+    callback set-mode(int);
+    /// Order of the choices of Format.
+    in property <int> video-format;
+    /// Set while the running capture records another format than chosen.
+    in property <string> format-warning;
+    callback set-video-format(int);
+    in property <bool> hdr-recording;
+    callback pick-target(int);
+    in property <bool> auto-capture;
+    in property <string> ignored;
+    in property <bool> vulkan-layer;
+    in property <bool> vulkan-restart;
+
+    in property <[GameRow]> games;
+    /// One of them is open.
+    in property <bool> game-open;
+    in property <GameRow> game;
+    in property <GameSettings> game-settings;
+    in property <GameDefaults> game-defaults;
+    in property <string> game-memory-needed;
+    in property <string> game-memory-warning;
+    in-out property <string> new-game;
+    in-out property <string> new-game-problem;
+    /// The first entry is a caption.
+    in property <[string]> open-programs;
+    callback open-game(int);
+    callback close-game;
+    callback add-game(string);
+    callback remove-game;
+    /// The setting (order of `GameSettings`) and the choice.
+    callback set-game-choice(int, int);
+
+    in property <bool> audio-system;
+    in property <[string]> system-devices;
+    in-out property <int> system-device;
+    in property <float> system-level;
+    in property <string> system-level-text;
+    /// 0 always on, 1 push to talk, 2 off
+    in property <int> microphone-mode;
+    in property <[string]> microphone-devices;
+    in-out property <int> microphone-device;
+    in property <float> microphone-level;
+    in property <string> microphone-level-text;
+    in property <bool> system-missing;
+    in property <bool> microphone-missing;
+    in property <bool> audio-mixed;
+    /// Several tracks in an exported MP4: 0 choose when exporting, 1 merge, 2 keep separate.
+    in-out property <int> export-audio;
+    callback set-microphone-mode(int);
+    /// For the microphone, and the choice.
+    callback pick-device(bool, int);
+    callback set-export-audio(int);
+
+    /// Save replay, record, replay, sidebar, screenshot, push to talk.
+    in property <[string]> hotkeys;
+    in property <[string]> hotkey-warnings;
+    /// The shortcut that waits for its keys, counted from 1.
+    in-out property <int> capturing;
+    in-out property <string> key-problem;
+    /// The shortcuts are those of the Ctrl+Alt preset. Push to talk does not count.
+    in property <bool> ctrl-alt-keys;
+    callback use-ctrl-alt-keys;
+
+    in property <string> folder;
+    in property <bool> own-folder;
+    in property <string> storage-used;
+    in property <string> storage-warning;
+    /// The limit that was typed is not set yet.
+    in property <bool> limit-typed;
+    in property <bool> storage-limited;
+    in property <float> storage-share;
+    callback choose-folder;
+    callback default-folder;
+
+    in property <bool> hover-preview;
+    in property <bool> relative-times;
+    in property <bool> storage-ring;
+    /// The theme and the size (order of the settings' values).
+    callback set-appearance(int, int);
+
+    in property <bool> autostart;
+    in property <bool> start-engine-with-app;
+    in property <bool> notifications;
+    in property <bool> overlay-notifications;
+    /// Order of the groups in `NotificationGroup`.
+    in property <[bool]> notification-types;
+    /// Order of the choices of Position.
+    in-out property <int> notification-position;
+    /// Seconds less one.
+    in-out property <int> notification-time;
+    callback set-notification-position(int);
+    callback set-notification-time(int);
+    in property <bool> overlay-sidebar;
+    /// 0 left, 1 right
+    in property <int> sidebar-side;
+    in property <[string]> sidebar-monitors;
+    in-out property <int> sidebar-monitor;
+    callback pick-sidebar-monitor(int);
+    callback set-autostart(bool);
+}
+
+/// One setting in a card.
+component Row inherits Rectangle {
+    in property <string> name;
+    in property <string> explanation;
+    in property <string> warning;
+    /// Names the row for the search, where the name alone is not enough.
+    in property <string> key: root.name;
+    in property <bool> first;
+    /// The control needs much room.
+    in property <bool> broad;
+    in property <bool> below;
+    property <bool> found: Settings.found == root.key;
+    changed found => {
+        if (root.found) {
+            // The next Tab goes to the control.
+            place.focus();
+            Settings.found-y = root.absolute-position.y;
+            Settings.found-height = root.height;
+            Settings.found-shown += 1;
+        }
+    }
+    if root.found: Rectangle { x: -8px; width: parent.width + 16px; border-radius: Theme.radius; background: Theme.soft; }
+    place := FocusScope { width: 0px; height: 0px; focus-on-click: false; focus-on-tab-navigation: false; }
+    VerticalLayout {
+        spacing: 10px;
+        padding-bottom: 2px;
+        if !root.first: Separator { }
+        SettingRow {
+            name: root.name;
+            explanation: root.explanation;
+            warning: root.warning;
+            stacked: root.below || (root.broad && Settings.narrow);
+            @children
+        }
+    }
+}
+
+component SwitchRow inherits Row {
+    in property <bool> checked;
+    in property <bool> enabled: Settings.editable;
+    in property <int> flag;
+    callback toggled(bool);
+    toggled(value) => { Settings.set-flag(root.flag, value); }
+    Switch { text: root.name; checked: root.checked; enabled: root.enabled; toggled(value) => { root.toggled(value); } }
+}
+
+component ChoiceRow inherits Row {
+    in property <[string]> options;
+    in property <int> selected;
+    in property <bool> enabled: Settings.editable;
+    callback picked(int);
+    broad: true;
+    Chips { label: root.name; options: root.options; selected: root.selected; enabled: root.enabled; picked(index) => { root.picked(index); } }
+}
+
+component NumberField inherits HorizontalLayout {
+    in property <int> field;
+    in property <string> name;
+    in property <string> unit;
+    in-out property <string> problem;
+    property <string> stored: Settings.numbers[root.field].value;
+    property <bool> ready: Settings.editable;
+    callback touched;
+    function reset() { edit.text = root.stored; root.problem = ""; }
+    changed stored => { root.reset(); }
+    changed ready => { root.reset(); }
+    property <int> resets: Settings.resets;
+    changed resets => { root.reset(); }
+    public function start() { edit.focus(); edit.select-all(); }
+    spacing: 6px;
+    alignment: end;
+    edit := TextField {
+        width: 90px;
+        text: root.stored;
+        enabled: Settings.editable;
+        input-type: InputType.number;
+        accessible-label: root.name + " in " + root.unit;
+        edited(text) => { root.touched(); root.problem = Settings.typed(root.field, text); }
+        accepted => { Settings.confirm(); }
+        changed focused => { if (!self.focused) { Settings.commit(); } }
+    }
+    Text { text: root.unit; color: Theme.dim; font-size: Theme.small; vertical-alignment: center; }
+}
+
+component NumberRow inherits Row {
+    in property <int> field;
+    in property <string> unit;
+    /// Shown while the number itself is fine.
+    in property <string> caution;
+    property <NumberSetting> setting: Settings.numbers[root.field];
+    property <bool> asked;
+    property <bool> own: root.asked || root.setting.selected < 0;
+    property <string> problem;
+    property <int> resets: Settings.resets;
+    changed resets => { root.asked = false; root.problem = ""; }
+    broad: true;
+    warning: root.problem != "" ? root.problem : root.caution;
+    HorizontalLayout {
+        spacing: 6px;
+        alignment: start;
+        Chips {
+            label: root.name;
+            options: root.setting.options;
+            selected: root.own ? -1 : root.setting.selected;
+            enabled: Settings.editable;
+            picked(index) => {
+                if (root.own) { Settings.focus-asked += 1; }
+                root.asked = false;
+                root.problem = "";
+                Settings.pick-number(root.field, index);
+            }
+        }
+        Chip { text: "Other..."; accessible-label: root.name + ": Other"; selected: root.own; enabled: Settings.editable; clicked => { root.asked = true; } }
+        if root.own: NumberField {
+            field: root.field;
+            name: root.name;
+            unit: root.unit;
+            problem <=> root.problem;
+            // Stays while a number on the way to another one is one of the choices.
+            touched => { root.asked = true; }
+            init => { if (root.asked) { self.start(); } }
+        }
+    }
+}
+
+component KeyButton inherits Press {
+    in property <int> shortcut;
+    in property <string> name;
+    property <bool> waiting: Settings.capturing == root.shortcut;
+    text: root.waiting ? "Press keys..." : Settings.hotkeys[root.shortcut - 1];
+    accessible-label: root.name + ": " + root.text;
+    enabled: Settings.editable;
+    height: Theme.chip;
+    min-width: max(110px, label.preferred-width + 20px);
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: root.waiting ? Theme.accent : root.hover ? Theme.faint : Theme.line;
+    background: root.waiting ? Theme.soft : root.down ? Theme.pressed : Theme.raised;
+    opacity: root.enabled ? 1 : Theme.disabled-opacity;
+    /// It was pressed with the keyboard, which comes back to it afterwards.
+    property <bool> by-key;
+    changed waiting => {
+        if (!root.waiting && root.by-key) { root.focus(); }
+    }
+    clicked => {
+        root.by-key = root.focused;
+        Settings.capturing = root.shortcut;
+        Settings.key-problem = "";
+        Settings.focus-asked += 1;
+    }
+    label := Text { text: root.text; color: Theme.text; font-size: Theme.font; }
+}
+
+component KeyRow inherits Row {
+    /// Order of `Settings.hotkeys`, counted from 1.
+    in property <int> shortcut;
+    property <bool> waiting: Settings.capturing == root.shortcut;
+    warning: root.waiting ? Settings.key-problem : Settings.hotkey-warnings[root.shortcut - 1];
+    VerticalLayout {
+        spacing: 3px;
+        HorizontalLayout { alignment: end; KeyButton { shortcut: root.shortcut; name: root.name; } }
+        if root.waiting: Note { text: "Esc cancels"; horizontal-alignment: right; }
+    }
+}
+
+component Bar inherits Rectangle {
+    in property <float> share;
+    in property <color> colour: Theme.ok;
+    width: 160px;
+    height: 6px;
+    border-radius: 3px;
+    clip: true;
+    background: Theme.raised;
+    Rectangle { x: 0; width: parent.width * clamp(root.share, 0, 1); background: root.colour; }
+}
+
+component LevelRow inherits Row {
+    in property <bool> active;
+    in property <float> level;
+    in property <string> level-text;
+    name: "Level";
+    explanation: "What Latch hears now.";
+    HorizontalLayout {
+        spacing: 8px;
+        opacity: root.active ? 1 : Theme.disabled-opacity;
+        VerticalLayout { alignment: center; Bar { share: root.level; colour: root.level > 0.98 ? Theme.recording : root.level > 0.9 ? Theme.warning : Theme.ok; } }
+        Text { width: 72px; text: root.level-text; horizontal-alignment: right; color: Theme.dim; font-size: Theme.small; vertical-alignment: center; }
+    }
+}
+
+component Foot inherits VerticalLayout {
+    in property <string> text;
+    spacing: 8px;
+    Separator { }
+    Note { text: root.text; }
+}
+
+component ResetButton inherits Button {
+    /// As in `App.page`.
+    in property <int> page;
+    in property <string> name;
+    text: "Reset to defaults";
+    accessible-label: "Reset " + root.name + " to defaults";
+    enabled: Settings.editable && Settings.resettable[root.page];
+    clicked => { Settings.focus-asked += 1; Settings.ask-reset(); }
+}
+
+/// The end of a page.
+component ResetFoot inherits HorizontalLayout {
+    in property <int> page;
+    in property <string> name;
+    alignment: end;
+    spacing: 12px;
+    @children
+    ResetButton { page: root.page; name: root.name; }
+}
+
+component MemoryRow inherits Row {
+    in property <string> needed;
+    Text { text: root.needed; color: Theme.text; font-size: Theme.font; font-weight: 600; }
+}
+
+component Preset inherits Press {
+    in property <string> name;
+    in property <string> explanation;
+    in property <string> cost;
+    in property <int> index;
+    property <bool> selected: Settings.numbers[0].selected == root.index;
+    text: "Quality: " + root.name;
+    enabled: Settings.editable;
+    min-width: 120px;
+    preferred-width: 120px;
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent : root.hover ? Theme.faint : Theme.line;
+    background: root.selected ? Theme.soft : root.down ? Theme.pressed : transparent;
+    opacity: root.enabled ? 1 : Theme.disabled-opacity;
+    accessible-checkable: true;
+    accessible-checked: root.selected;
+    clicked => { Settings.pick-number(0, root.index); }
+    VerticalLayout {
+        padding: 11px;
+        padding-left: 13px;
+        padding-right: 13px;
+        spacing: 2px;
+        alignment: start;
+        Text { text: root.name; color: Theme.text; font-size: Theme.font; font-weight: 600; }
+        Note { text: root.explanation; }
+        Note { text: root.cost; }
+    }
+}
+
+component Page inherits VerticalLayout {
+    alignment: start;
+    spacing: Theme.gap;
+}
+
+component CapturePage inherits Page {
+    Card {
+        Heading { text: "Quality"; }
+        HorizontalLayout {
+            spacing: 10px;
+            // The costs are 450 MB an hour for each Mbps.
+            Preset { index: 0; name: "Performance"; explanation: "Smallest files."; cost: "20 Mbps, 9 GB per hour"; }
+            Preset { index: 1; name: "Balanced"; explanation: "More detail in motion. The default."; cost: "30 Mbps, 13.5 GB per hour"; }
+            Preset { index: 2; name: "High"; explanation: "Suggested for 4K games."; cost: "50 Mbps, 22.5 GB per hour"; }
+        }
+        Row {
+            property <string> problem;
+            first: true;
+            name: "Bitrate";
+            explanation: Settings.per-hour;
+            warning: self.problem;
+            NumberField { field: 0; name: "Bitrate"; unit: "Mbps"; problem <=> parent.problem; }
+        }
+        ChoiceRow {
+            name: "Format";
+            explanation: Settings.video-format == 1 ? "A sharper picture at the same size. Some players and websites cannot open it." : Settings.video-format == 2 ? "The sharpest picture at the same size. Needs an RTX 40 or newer to record, and a recent player." : "Opens everywhere.";
+            warning: Settings.format-warning;
+            options: ["H.264", "HEVC", "AV1"];
+            selected: Settings.video-format;
+            picked(format) => { Settings.set-video-format(format); }
+        }
+        SwitchRow {
+            flag: 15;
+            name: "Record HDR games in HDR";
+            explanation: Settings.hdr-recording ? "On an HDR screen, saved as HEVC, or AV1 if chosen. Many players and sites show such files with wrong colours; an MP4 export as H.264 has normal ones. Where Latch uses Windows capture, games without HDR are saved this way too." : "Off: HDR games are recorded in normal colours, which look right everywhere.";
+            checked: Settings.hdr-recording;
+        }
+        Row {
+            name: "Picture";
+            explanation: "The size of the game, up to 3840 x 2160, at 60 frames per second.";
+            Note { text: "Not adjustable"; }
+        }
+    }
+    Card {
+        Heading { text: "Instant replay"; }
+        NumberRow { first: true; field: 1; name: "Length"; key: "Replay length"; unit: "seconds"; explanation: "How far back a saved replay goes."; }
+        MemoryRow { name: "Memory needed"; explanation: "Length times bitrate, held in RAM while replay is on."; warning: Settings.memory-warning; needed: Settings.memory-needed; }
+        NumberRow { field: 2; name: "Memory limit"; unit: "MB"; explanation: "Replay never uses more than this, even if it then keeps less."; }
+        SwitchRow { flag: 3; name: "Recordings include the replay"; explanation: "A new recording starts with what replay already holds."; checked: Settings.recording-includes-replay; }
+    }
+    Card {
+        Heading { text: "What is captured"; }
+        ChoiceRow {
+            first: true;
+            name: "Source";
+            explanation: Settings.mode == 1 ? "The chosen program's window, wherever focus is." : Settings.mode == 2 ? "The app you were last using." : Settings.mode == 3 ? "Everything on one display." : "A fullscreen or borderless game. For a windowed game, use Window.";
+            options: ["Fullscreen game", "Window", "App in front", "Display"];
+            selected: Settings.mode;
+            picked(mode) => { Settings.set-mode(mode); }
+        }
+        if Settings.mode == 1 || Settings.mode == 3: Row {
+            name: Settings.mode == 1 ? "Window" : "Display";
+            key: "Captured window or display";
+            warning: Settings.target-warning;
+            broad: true;
+            Dropdown {
+                width: 310px;
+                model: Settings.targets;
+                current-index <=> Settings.target;
+                enabled: Settings.editable;
+                accessible-label: Settings.mode == 1 ? "Window" : "Display";
+                selected(value) => { Settings.pick-target(self.current-index); }
+            }
+        }
+        SwitchRow {
+            flag: 8;
+            name: "Turn on replay when a game starts";
+            explanation: Settings.mode == 1 ? "Starts when the chosen program comes to the front, at any size." : "Starts for fullscreen games. Browsers, launchers and video players are left out.";
+            checked: Settings.auto-capture;
+        }
+        Row {
+            name: "Never for these programs";
+            explanation: "Names separated by commas.";
+            broad: true;
+            TextField {
+                property <string> stored: Settings.ignored;
+                changed stored => { if (!self.focused) { self.text = self.stored; } }
+                width: 260px;
+                text: self.stored;
+                placeholder-text: "photoshop, blender";
+                accessible-label: "Never for these programs";
+                enabled: Settings.editable && Settings.auto-capture;
+                edited(text) => { Settings.typed(7, text); }
+                accepted => { Settings.commit(); }
+                changed focused => { if (!self.focused) { Settings.commit(); self.text = self.stored; } }
+            }
+        }
+        Foot { text: "Changes of the source, the quality and the replay apply the next time capture starts."; }
+    }
+    Card {
+        Heading { text: "Vulkan games"; }
+        SwitchRow {
+            first: true;
+            flag: 7;
+            name: "Use the Latch Vulkan layer";
+            explanation: "Loads into every Vulkan app, including games with anti-cheat. Without it, Windows capture is used.";
+            warning: Settings.vulkan-restart ? "Restart Latch and the game to apply." : "";
+            checked: Settings.vulkan-layer;
+        }
+    }
+    ResetFoot { page: 1; name: "Capture"; }
+}
+
+component GamesPage inherits Page {
+    Card {
+        Heading { text: "Games with their own settings"; }
+        for game[index] in Settings.games: Row {
+            first: index == 0;
+            name: game.name;
+            key: game.name;
+            explanation: game.detail;
+            Button { text: "Change"; accessible-label: "Change " + game.name; enabled: Settings.editable; clicked => { Settings.focus-asked += 1; Settings.open-game(index); } }
+        }
+        if Settings.games.length == 0: Note { text: "No games yet. All games use the settings on the other pages."; }
+    }
+    Card {
+        Heading { text: "Add a game"; }
+        Row {
+            first: true;
+            name: "Program";
+            key: "Add a game";
+            explanation: "Pick an open program or type its name.";
+            warning: Settings.new-game-problem;
+            broad: true;
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: Settings.narrow ? start : end;
+                Dropdown {
+                    width: 150px;
+                    enabled: Settings.editable;
+                    model: Settings.open-programs;
+                    accessible-label: "Open programs";
+                    selected(value) => {
+                        if (self.current-index > 0) { Settings.new-game = value; Settings.new-game-problem = ""; }
+                        self.current-index = 0;
+                    }
+                }
+                TextField {
+                    width: 150px;
+                    text <=> Settings.new-game;
+                    placeholder-text: "valheim.exe";
+                    accessible-label: "Program name";
+                    enabled: Settings.editable;
+                    edited => { Settings.new-game-problem = ""; }
+                    accepted => { Settings.add-game(Settings.new-game); }
+                }
+                Button { text: "Add game"; enabled: Settings.editable; clicked => { Settings.add-game(Settings.new-game); } }
+            }
+        }
+    }
+}
+
+component GamePage inherits Page {
+    HorizontalLayout {
+        spacing: 12px;
+        Button { text: "Games"; accessible-label: "Back to the games"; icon: Icons.back; clicked => { Settings.focus-asked += 1; Settings.close-game(); } }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text { text: Settings.game.name; color: Theme.text; font-size: Theme.heading; font-weight: 600; overflow: elide; }
+            Note { text: Settings.game.exe; }
+        }
+    }
+    Card {
+        Heading { text: "Capture"; }
+        ChoiceRow {
+            first: true;
+            below: true;
+            name: "Turn on replay when this game starts";
+            explanation: "On works at any window size, even when it is off for other games.";
+            options: ["Default (" + Settings.game-defaults.auto-capture + ")", "On", "Off"];
+            selected: Settings.game-settings.auto-capture;
+            picked(choice) => { Settings.set-game-choice(0, choice); }
+        }
+        ChoiceRow {
+            below: true;
+            name: "Capture method";
+            explanation: Settings.game-settings.capture == 1 ? "Nothing is loaded into the game." : "";
+            warning: Settings.game-settings.capture == 2 ? "Records everything shown on that display, not only the game." : "";
+            options: ["Default (Automatic)", "Windows capture", "Whole display"];
+            selected: Settings.game-settings.capture;
+            picked(choice) => { Settings.set-game-choice(1, choice); }
+        }
+    }
+    Card {
+        Heading { text: "Video and replay"; }
+        NumberRow { first: true; below: true; field: 4; name: "Bitrate"; unit: "Mbps"; }
+        NumberRow { below: true; field: 5; name: "Replay length"; unit: "seconds"; }
+        NumberRow { below: true; field: 6; name: "Replay memory limit"; unit: "MB"; }
+        MemoryRow { below: true; name: "Memory needed"; needed: Settings.game-memory-needed; warning: Settings.game-memory-warning; }
+    }
+    Card {
+        Heading { text: "Audio"; }
+        ChoiceRow {
+            first: true;
+            below: true;
+            name: "System sound";
+            options: ["Default (" + Settings.game-defaults.system-audio + ")", "On", "Off"];
+            selected: Settings.game-settings.system-audio;
+            picked(choice) => { Settings.set-game-choice(2, choice); }
+        }
+        ChoiceRow {
+            below: true;
+            name: "Microphone";
+            options: ["Default (" + Settings.game-defaults.microphone + ")", "Always on", "Push to talk", "Off"];
+            selected: Settings.game-settings.microphone;
+            picked(choice) => { Settings.set-game-choice(3, choice); }
+        }
+        ChoiceRow {
+            below: true;
+            name: "Audio tracks";
+            options: ["Default (" + Settings.game-defaults.audio-tracks + ")", "Separate", "One mixed track"];
+            selected: Settings.game-settings.audio-tracks;
+            picked(choice) => { Settings.set-game-choice(4, choice); }
+        }
+    }
+    HorizontalLayout {
+        spacing: 12px;
+        Note { text: "Changes apply the next time capture starts."; vertical-alignment: center; horizontal-stretch: 1; }
+        ResetButton { page: 5; name: Settings.game.name; }
+        Button { text: "Remove game"; icon: Icons.delete; enabled: Settings.editable; clicked => { Settings.focus-asked += 1; Settings.remove-game(); } }
+    }
+}
+
+component AudioPage inherits Page {
+    property <bool> microphone: Settings.microphone-mode != 2;
+    Card {
+        Heading { text: "Game sound"; }
+        SwitchRow { first: true; flag: 4; name: "Record system sound"; explanation: "Everything you hear, at the level the device delivers."; checked: Settings.audio-system; }
+        Row {
+            name: "Device";
+            key: "System sound device";
+            explanation: "An output device, or a mixer input.";
+            warning: Settings.system-missing && Settings.audio-system ? "Not connected." : "";
+            broad: true;
+            Dropdown {
+                width: 310px;
+                model: Settings.system-devices;
+                current-index <=> Settings.system-device;
+                enabled: Settings.editable && Settings.audio-system;
+                accessible-label: "System sound device";
+                selected(value) => { Settings.pick-device(false, self.current-index); }
+            }
+        }
+        LevelRow { key: "System sound level"; active: Settings.editable && Settings.audio-system; level: Settings.system-level; level-text: Settings.system-level-text; }
+    }
+    Card {
+        Heading { text: "Microphone"; }
+        ChoiceRow {
+            first: true;
+            name: "Record microphone";
+            explanation: Settings.microphone-mode == 1 ? "Only while the push to talk key is held. Changes at once." : Settings.microphone-mode == 2 ? "If capture started without it, it is recorded from the next start on." : "Changes at once, also while recording.";
+            options: ["Always on", "Push to talk", "Off"];
+            selected: Settings.microphone-mode;
+            picked(mode) => { Settings.set-microphone-mode(mode); }
+        }
+        if Settings.microphone-mode == 1: KeyRow { shortcut: 6; name: "Push to talk key"; explanation: "A single key or mouse button works. The game still receives it."; }
+        Row {
+            name: "Device";
+            key: "Microphone device";
+            warning: Settings.microphone-missing && root.microphone ? "Not connected." : "";
+            broad: true;
+            Dropdown {
+                width: 310px;
+                model: Settings.microphone-devices;
+                current-index <=> Settings.microphone-device;
+                enabled: Settings.editable && root.microphone;
+                accessible-label: "Microphone device";
+                selected(value) => { Settings.pick-device(true, self.current-index); }
+            }
+        }
+        LevelRow { key: "Microphone level"; active: Settings.editable && root.microphone; level: Settings.microphone-level; level-text: Settings.microphone-level-text; }
+    }
+    Card {
+        Heading { text: "Files"; }
+        ChoiceRow {
+            first: true;
+            name: "Audio tracks in recordings";
+            explanation: Settings.audio-mixed ? "Every player plays it. The sources cannot be separated later." : "Each source can be edited on its own. Many players play only the first track.";
+            options: ["Separate", "One mixed track"];
+            selected: Settings.audio-mixed ? 1 : 0;
+            enabled: Settings.editable && Settings.audio-system && root.microphone;
+            picked(choice) => { Settings.set-flag(9, choice == 1); }
+        }
+        ChoiceRow {
+            name: "Several tracks in an exported MP4";
+            explanation: "Many players and sites use only the first track.";
+            options: ["Choose when exporting", "Merge", "Keep separate"];
+            selected: Settings.export-audio;
+            picked(choice) => { Settings.set-export-audio(choice); }
+        }
+        Foot { text: "Device and track changes apply the next time capture starts."; }
+    }
+    ResetFoot { page: 2; name: "Audio"; }
+}
+
+component ShortcutsPage inherits Page {
+    Card {
+        Heading { text: "Shortcuts"; }
+        KeyRow { first: true; shortcut: 1; name: "Save replay"; explanation: "Keeps what just happened."; }
+        KeyRow { shortcut: 2; name: "Start or stop recording"; }
+        KeyRow { shortcut: 3; name: "Instant replay on or off"; explanation: "Also starts capture if it is not running."; }
+        KeyRow { shortcut: 5; name: "Screenshot"; }
+        KeyRow { shortcut: 4; name: "Open the sidebar in a game"; explanation: Settings.overlay-sidebar ? "" : "The sidebar is off (see General)."; }
+        KeyRow { shortcut: 6; name: "Push to talk (hold)"; explanation: Settings.microphone-mode == 1 ? "A single key or mouse button works." : "Used when the microphone is set to Push to talk."; }
+        Foot { text: "Click a shortcut, then press the new keys. It works everywhere at once."; }
+    }
+    ResetFoot {
+        page: 3;
+        name: "Shortcuts";
+        Button {
+            text: "Ctrl+Alt preset";
+            enabled: Settings.editable && !Settings.ctrl-alt-keys;
+            clicked => { Settings.focus-asked += 1; Settings.use-ctrl-alt-keys(); }
+        }
+    }
+}
+
+component StoragePage inherits Page {
+    Card {
+        Heading { text: "Folder"; }
+        Row {
+            first: true;
+            name: "Save to";
+            explanation: Settings.folder + ". One folder per game. Existing files are not moved.";
+            broad: true;
+            HorizontalLayout {
+                spacing: 6px;
+                alignment: start;
+                Button { text: "Change..."; accessible-label: "Change the folder"; enabled: Settings.editable; clicked => { Settings.choose-folder(); } }
+                if Settings.own-folder: Button { text: "Use default"; accessible-label: "Use the default folder"; enabled: Settings.editable; clicked => { Settings.focus-asked += 1; Settings.default-folder(); } }
+            }
+        }
+    }
+    Card {
+        Heading { text: "Storage limit"; }
+        NumberRow { first: true; field: 3; name: "Keep at most"; unit: "GB"; explanation: "Over the limit, the oldest recordings are deleted for good, not moved to the Recycle Bin."; caution: (Settings.limit-typed ? "Press Enter to set this limit. " : "") + Settings.storage-warning; }
+        Row { name: "Never deleted"; explanation: "Favourites, recordings with a project, clips, MP4 files, screenshots and recordings you renamed."; }
+        Row {
+            name: "Used now";
+            explanation: Settings.storage-used;
+            if Settings.storage-limited: Bar { share: Settings.storage-share; colour: Settings.storage-share > 1 ? Theme.warning : Theme.accent; }
+        }
+    }
+    ResetFoot { page: 8; name: "Storage"; }
+}
+
+component AppearancePage inherits Page {
+    Card {
+        Heading { text: "Look"; }
+        ChoiceRow {
+            first: true;
+            name: "Theme";
+            explanation: "OLED black turns pixels off in the dark areas of an OLED screen.";
+            options: ["Blue-grey", "OLED black"];
+            selected: Theme.oled ? 1 : 0;
+            picked(theme) => { Settings.set-appearance(theme, Theme.size); }
+        }
+        ChoiceRow {
+            name: "Size";
+            explanation: "How much fits on the screen.";
+            options: ["Compact", "Normal", "Roomy"];
+            selected: Theme.size;
+            picked(size) => { Settings.set-appearance(Theme.oled ? 1 : 0, size); }
+        }
+        ChoiceRow {
+            name: "Storage in the collapsed sidebar";
+            explanation: "Shows how full the drive or the storage limit is.";
+            options: ["Bar", "Ring"];
+            selected: Settings.storage-ring ? 1 : 0;
+            picked(choice) => { Settings.set-flag(13, choice == 1); }
+        }
+    }
+    Card {
+        Heading { text: "Library"; }
+        SwitchRow { first: true; flag: 11; name: "Play a preview under the mouse"; explanation: "Silent. Turn it off to save processor time."; checked: Settings.hover-preview; }
+        ChoiceRow {
+            name: "Time format";
+            explanation: "Under a day heading and in Details the exact time is shown.";
+            options: ["Exact", "2 h ago"];
+            selected: Settings.relative-times ? 1 : 0;
+            picked(choice) => { Settings.set-flag(12, choice == 1); }
+        }
+    }
+    ResetFoot { page: 7; name: "Appearance"; }
+}
+
+component NotificationsPage inherits Page {
+    property <bool> any: Settings.editable && Settings.notifications;
+    property <bool> over-game: root.any && Settings.overlay-notifications;
+    Card {
+        Heading { text: "Notifications"; }
+        SwitchRow { first: true; flag: 1; name: "Show notifications"; explanation: "Saved replays, recordings and errors."; checked: Settings.notifications; }
+        SwitchRow { flag: 2; name: "Show them over the game"; explanation: "When off, Windows shows them, but not during Do not disturb."; checked: Settings.overlay-notifications; enabled: root.any; }
+    }
+    Card {
+        Heading { text: "Which ones"; }
+        SwitchRow { first: true; flag: 20; name: "Capture started or ended"; checked: Settings.notification-types[0]; enabled: root.any; }
+        SwitchRow { flag: 21; name: "Instant replay on or off"; checked: Settings.notification-types[1]; enabled: root.any; }
+        SwitchRow { flag: 22; name: "Replay saved"; checked: Settings.notification-types[2]; enabled: root.any; }
+        SwitchRow { flag: 23; name: "Recording started or saved"; checked: Settings.notification-types[3]; enabled: root.any; }
+        SwitchRow { flag: 24; name: "Screenshot saved"; checked: Settings.notification-types[4]; enabled: root.any; }
+        SwitchRow { flag: 25; name: "Problems"; explanation: "Something failed or was refused."; checked: Settings.notification-types[5]; enabled: root.any; }
+    }
+    Card {
+        Heading { text: "Over the game"; }
+        Row {
+            first: true;
+            name: "Position";
+            explanation: "On the screen the game is on.";
+            Dropdown {
+                width: 150px;
+                model: ["Top left", "Top centre", "Top right", "Bottom left", "Bottom right"];
+                current-index <=> Settings.notification-position;
+                enabled: root.over-game;
+                accessible-label: "Position";
+                selected(value) => { Settings.set-notification-position(self.current-index); }
+            }
+        }
+        Row {
+            name: "Shown for";
+            Dropdown {
+                width: 150px;
+                model: ["1 second", "2 seconds", "3 seconds", "4 seconds", "5 seconds", "6 seconds", "7 seconds", "8 seconds", "9 seconds", "10 seconds", "11 seconds", "12 seconds", "13 seconds", "14 seconds", "15 seconds"];
+                current-index <=> Settings.notification-time;
+                enabled: root.over-game;
+                accessible-label: "Shown for";
+                selected(value) => { Settings.set-notification-time(self.current-index); }
+            }
+        }
+    }
+    ResetFoot { page: 9; name: "Notifications"; }
+}
+
+component GeneralPage inherits Page {
+    Card {
+        Heading { text: "Start"; }
+        SwitchRow { first: true; name: "Start with Windows"; explanation: "Latch waits in the notification area."; checked: Settings.autostart; toggled(value) => { Settings.set-autostart(value); } }
+        SwitchRow { flag: 10; name: "Start the engine when this app opens"; explanation: "The engine captures and keeps the settings. One that you exit stays off until the app is opened again."; checked: Settings.start-engine-with-app; }
+    }
+    Card {
+        Heading { text: "Sidebar (experimental)"; }
+        SwitchRow {
+            first: true;
+            flag: 6;
+            name: "Sidebar over the game";
+            explanation: (Settings.hotkeys[3] == "" ? "" : "Opens with " + Settings.hotkeys[3] + ". ") + "Its cost in games is not measured yet, and it may minimise exclusive fullscreen games.";
+            checked: Settings.overlay-sidebar;
+        }
+        ChoiceRow {
+            name: "Side of the sidebar";
+            explanation: "Which edge of the screen it opens at.";
+            options: ["Left", "Right"];
+            selected: Settings.sidebar-side;
+            enabled: Settings.editable && Settings.overlay-sidebar;
+            picked(choice) => { Settings.set-flag(14, choice == 1); }
+        }
+        Row {
+            name: "Monitor of the sidebar";
+            explanation: "Applies the next time the sidebar opens.";
+            broad: true;
+            Dropdown {
+                width: 310px;
+                model: Settings.sidebar-monitors;
+                current-index <=> Settings.sidebar-monitor;
+                enabled: Settings.editable && Settings.overlay-sidebar;
+                accessible-label: "Monitor of the sidebar";
+                selected(value) => { Settings.pick-sidebar-monitor(self.current-index); }
+            }
+        }
+    }
+    ResetFoot { page: 4; name: "General"; }
+}
+
+component Result inherits Press {
+    in property <FoundSetting> setting;
+    text: root.setting.name;
+    border-radius: 4px;
+    background: root.hover ? Theme.raised : transparent;
+    HorizontalLayout {
+        padding: 7px;
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 16px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            Text { text: root.setting.name; color: Theme.text; font-size: Theme.font; font-weight: 600; overflow: elide; }
+            if root.setting.explanation != "": Note { text: root.setting.explanation; }
+        }
+        Note { text: root.setting.place; vertical-alignment: center; horizontal-alignment: right; wrap: no-wrap; }
+    }
+}
+
+component Results inherits Page {
+    Card {
+        Heading { text: Settings.results.length == 0 ? "No setting matches \"" + Settings.query + "\"" : Settings.results.length == 1 ? "1 setting" : Settings.results.length + " settings"; }
+        for setting[index] in Settings.results: VerticalLayout {
+            spacing: 8px;
+            if index > 0: Separator { }
+            Result { setting: setting; clicked => { Settings.open-result(index); } }
+        }
+        if Settings.results.length == 0: HorizontalLayout {
+            alignment: start;
+            Button { text: "Clear search"; clicked => { Settings.query = ""; Settings.focus-asked += 1; } }
+        }
+    }
+}
+
+component Group inherits Text {
+    color: Theme.faint;
+    font-size: Theme.small;
+    height: 26px;
+    vertical-alignment: bottom;
+}
+
+/// The list of the pages; `page` as in `App.page`.
+export component SettingsSidebar inherits VerticalLayout {
+    in property <int> page;
+    /// And whether its row has the keyboard focus.
+    callback navigate(int, bool);
+    padding: 8px;
+    padding-top: 10px;
+    spacing: 2px;
+    alignment: start;
+    for group in [
+        { name: "Recording", pages: [{ page: 1, name: "Capture", icon: Icons.capture }, { page: 5, name: "Games", icon: Icons.game }, { page: 2, name: "Audio", icon: Icons.microphone }, { page: 3, name: "Shortcuts", icon: Icons.keyboard }] },
+        { name: "Files", pages: [{ page: 8, name: "Storage", icon: Icons.storage }] },
+        { name: "App", pages: [{ page: 7, name: "Appearance", icon: Icons.appearance }, { page: 9, name: "Notifications", icon: Icons.notifications }, { page: 4, name: "General", icon: Icons.general }] },
+    ]: VerticalLayout {
+        spacing: 2px;
+        HorizontalLayout { padding-left: 10px; padding-bottom: 4px; Group { text: group.name; } }
+        for entry in group.pages: ListRow { text: entry.name; icon: entry.icon; selected: root.page == entry.page; clicked => { root.navigate(entry.page, self.focused); } }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    in property <int> page;
+    in property <string> note;
+    in property <string> notice;
+    property <bool> searching: Settings.query != "";
+    property <bool> narrow: self.width < (Theme.size == 2 ? 790px : 680px);
+    changed narrow => { Settings.narrow = root.narrow; }
+    init => { Settings.narrow = root.narrow; }
+    // Every page starts at its top.
+    property <string> shown: root.searching ? "search" : root.page + (Settings.game-open ? "game" : "");
+    changed shown => { view.content-y = 0; }
+    property <int> found-shown: Settings.found-shown;
+    changed found-shown => {
+        view.content-y = clamp(view.content-y - (Settings.found-y - view.absolute-position.y) + (view.height - Settings.found-height) / 2, min(0px, view.height - view.content-height), 0px);
+    }
+
+    // A click beside the controls takes the keyboard out of a text field.
+    TouchArea { clicked => { Settings.focus-asked += 1; } }
+    VerticalLayout {
+        padding-left: Theme.pad;
+        padding-top: 12px;
+        spacing: 12px;
+        HorizontalLayout {
+            height: Theme.control;
+            padding-right: Theme.pad;
+            spacing: 10px;
+            Text {
+                text: root.searching ? "Search" : root.page == 1 ? "Capture" : root.page == 2 ? "Audio" : root.page == 3 ? "Shortcuts" : root.page == 5 ? "Games" : root.page == 7 ? "Appearance" : root.page == 8 ? "Storage" : root.page == 9 ? "Notifications" : "General";
+                color: Theme.text;
+                font-size: Theme.title;
+                font-weight: 600;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            TextField {
+                width: 220px;
+                accessible-label: "Search all settings";
+                placeholder-text: "Search all settings";
+                text <=> Settings.query;
+                edited(text) => { Settings.search(text); }
+                accepted => { if (Settings.results.length > 0) { Settings.open-result(0); } }
+                property <int> asked: Settings.search-asked;
+                changed asked => { self.focus(); }
+            }
+        }
+        view := ScrollView {
+            vertical-stretch: 1;
+            HorizontalLayout {
+                padding-right: Theme.pad;
+                padding-bottom: Theme.pad;
+                Rectangle { }
+                VerticalLayout {
+                    alignment: start;
+                    spacing: Theme.gap;
+                    max-width: 820px;
+                    horizontal-stretch: 1000;
+                    if !root.searching && !Settings.online && !Settings.starting: Rectangle {
+                        border-radius: Theme.card-radius;
+                        border-width: 1px;
+                        border-color: Theme.warning;
+                        HorizontalLayout {
+                            padding: 10px;
+                            padding-left: Theme.pad;
+                            padding-right: Theme.pad;
+                            spacing: 16px;
+                            Text { text: "Latch is not running. Start it to change these settings."; color: Theme.text; font-size: Theme.font; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; }
+                            Button { text: "Start Latch"; primary: true; clicked => { Settings.focus-asked += 1; Settings.start-engine(); } }
+                        }
+                    }
+                    if root.searching: Results { }
+                    if !root.searching && root.page == 1: CapturePage { }
+                    if !root.searching && root.page == 2: AudioPage { }
+                    if !root.searching && root.page == 3: ShortcutsPage { }
+                    if !root.searching && root.page == 4: GeneralPage { }
+                    if !root.searching && root.page == 5 && !Settings.game-open: GamesPage { }
+                    if !root.searching && root.page == 5 && Settings.game-open: GamePage { }
+                    if !root.searching && root.page == 7: AppearancePage { }
+                    if !root.searching && root.page == 8: StoragePage { }
+                    if !root.searching && root.page == 9: NotificationsPage { }
+                }
+                Rectangle { }
+            }
+        }
+        if root.note != "" || root.notice != "": VerticalLayout {
+            padding-right: Theme.pad;
+            padding-bottom: 10px;
+            if root.note != "": Note { text: root.note; }
+            if root.notice != "": Note { text: root.notice; warn: true; }
+        }
+    }
+}

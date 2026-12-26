@@ -1,0 +1,356 @@
+import { ScrollView } from "std-widgets.slint";
+import { Button, Divider } from "../../latch-shared/ui/controls.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+import { Around, LibraryDialogs } from "dialogs.slint";
+import { Editor } from "editor.slint";
+import { Library, LibraryPage, LibrarySidebar } from "library.slint";
+import { MainSidebar, StateCard, StorageCard } from "navigation.slint";
+import { PlayerPage } from "player.slint";
+import { Settings, SettingsPage, SettingsSidebar } from "settings.slint";
+
+export { Editor, Library, Settings, Theme }
+
+/// A question over the whole window.
+component Question inherits Rectangle {
+    in property <string> title;
+    in property <string> detail;
+    in property <string> yes;
+    callback answer(bool);
+    background: Theme.scrim;
+    TouchArea { }
+    Rectangle {
+        width: 380px;
+        height: dialog.preferred-height;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.surface;
+        Around { reached => { accept.focus(); } }
+        dialog := VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Text { text: root.title; color: Theme.text; font-size: Theme.heading; font-weight: 600; wrap: word-wrap; min-width: 0px; }
+            if root.detail != "": Text { text: root.detail; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+            HorizontalLayout {
+                spacing: 8px;
+                init => { cancel.focus(); }
+                cancel := Button { text: "Cancel"; clicked => { root.answer(false); } }
+                accept := Button { text: root.yes; primary: true; clicked => { root.answer(true); } }
+            }
+        }
+        Around { reached => { cancel.focus(); } }
+    }
+}
+
+export component App inherits Window {
+    title: "Latch";
+    icon: @image-url("../../latch-shared/assets/latch.png");
+    preferred-width: 1200px;
+    preferred-height: 760px;
+    // Fits a screen of 1280 x 720 at 150 % between its title and task bar.
+    out property <length> least-width: Theme.size == 0 ? 780px : 840px;
+    out property <length> least-height: 400px;
+    min-width: self.least-width;
+    min-height: self.least-height;
+    background: Theme.background;
+    default-font-size: Theme.font;
+
+    /// 0 library, 1 capture, 2 audio, 3 shortcuts, 4 general, 5 games, 6 player, 7 appearance, 8 storage, 9 notifications
+    in-out property <int> page: 0;
+    /// The page of the settings that was open last.
+    property <int> settings-page: 1;
+    in property <bool> sidebar-collapsed;
+    /// Wider with the larger text of roomy, so that "155 GB free of 931 GB" fits in the storage card.
+    property <length> sidebar-open: Theme.size == 2 ? 210px : 186px;
+    /// Opened, it leaves the widest rows of the editor and the settings their room.
+    property <bool> sidebar-fixed: self.width < (Theme.size == 0 ? 912px : Theme.size == 2 ? 1116px : 992px);
+    property <bool> sidebar-small: root.sidebar-collapsed || root.sidebar-fixed;
+    property <length> sidebar-width: root.sidebar-small ? 54px : root.sidebar-open;
+    in property <string> state: "Connecting...";
+    in property <string> state-detail;
+    in property <bool> recording;
+    in property <bool> capturing;
+    in property <bool> can-save;
+    in-out property <string> notice;
+    in-out property <string> note;
+
+    in property <string> storage-used;
+    in property <string> storage-left;
+    in property <float> storage-share;
+    in property <float> storage-other;
+    in property <bool> storage-nearly-full;
+    in property <string> confirm-title;
+    in property <string> confirm-name;
+    in property <bool> confirming;
+
+    /// Several tracks in an exported MP4: 0 choose when exporting, 1 merge, 2 keep separate.
+    in-out property <int> export-audio <=> Settings.export-audio;
+    /// The choice for files exported from the library while `export-audio` is 0.
+    in-out property <bool> export-merge: true;
+    out property <bool> export-merged: root.export-audio == 0 ? root.export-merge : root.export-audio == 1;
+    /// The largest size of these files in MB; empty for no limit.
+    in-out property <string> export-limit;
+
+    // Kept here, because `Editor` has no page of its own that would always exist.
+    property <bool> editing: Editor.editing;
+    /// A text field goes away with the keyboard focus.
+    changed editing => { keys.focus(); Editor.editing-changed(root.editing); }
+    property <bool> full: Editor.full;
+    changed full => { keys.focus(); Editor.full-changed(root.full); }
+    property <int> keys-asked: Editor.keys-asked;
+    changed keys-asked => { keys.focus(); }
+    property <bool> saving: Editor.saving;
+    changed saving => { if (!root.confirming && !Settings.asking) { keys.focus(); } }
+    property <bool> marked: Editor.marked;
+    changed marked => { if (!root.marked) { keys.focus(); } }
+
+    callback navigate(int);
+    callback start-engine;
+    callback start-capture;
+    callback save-replay;
+    callback toggle-recording;
+    callback set-sidebar-collapsed(bool);
+    callback refresh-library;
+    callback open-library-folder;
+    callback answer-delete(bool);
+    public function close-dialog() { Library.dialog = 0; root.give-back(); }
+    /// After a dialog or the player: to the file it was opened from with the keyboard, else to the window.
+    function give-back() {
+        keys.focus();
+        Library.returning = root.page == 0 && Library.by-key;
+        if (root.page == 0) { Library.by-key = false; }
+    }
+    /// The row of the navigation that was pressed with the keyboard keeps it.
+    property <bool> keep-focus;
+    /// Starts or stops the level subscription to match what is visible.
+    callback check-meters;
+    /// Keys pressed for `Settings.capturing`, or the name of a mouse button.
+    callback capture-hotkey(string, bool, bool, bool, bool);
+    property <int> focus-asked: Settings.focus-asked;
+    // The same click may have opened a question, which keeps the keyboard.
+    changed focus-asked => { if (!Settings.asking) { keys.focus(); } }
+
+    // A control that goes away or is switched off must not take the keyboard with it.
+    changed confirming => { if (!root.confirming) { root.give-back(); } }
+    property <bool> asking: Settings.asking;
+    changed asking => { if (!root.asking) { Settings.focus-asked += 1; } }
+    changed page => {
+        if (root.page != 6) { Editor.full = false; }
+        if (root.page != 0 && root.page != 6) {
+            root.settings-page = root.page;
+            Library.by-key = false;
+        }
+        if (!root.keep-focus) { root.give-back(); }
+        root.keep-focus = false;
+    }
+
+    // Only while the Audio page is open: notices that the window was minimised or restored.
+    Timer {
+        interval: 500ms;
+        running: root.page == 2;
+        triggered => { root.check-meters(); }
+    }
+
+    keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-tab-navigation: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.confirming) { root.answer-delete(false); return accept; }
+                if (Settings.asking) { Settings.answer(false); return accept; }
+                if (Library.dialog != 0) { root.close-dialog(); return accept; }
+                if (Settings.capturing != 0) { Settings.capturing = 0; return accept; }
+                if (root.page == 6 && Editor.full) { Editor.full = false; return accept; }
+                // First out of a text field or away from a button.
+                if (root.page == 6 && !keys.has-focus) { keys.focus(); return accept; }
+                if (root.page == 6 && Editor.editing) { Editor.editing = false; return accept; }
+                if (root.page == 6) { root.navigate(0); return accept; }
+                if (root.page == 0 && Library.selecting) {
+                    // The bar for the selected files goes away.
+                    if (Library.file-focused < 0) { keys.focus(); }
+                    Library.end-selection();
+                    return accept;
+                }
+                if (root.page == 0) {
+                    if (Library.query != "") { Library.clear-search(); }
+                    keys.focus();
+                    return accept;
+                }
+                if (Settings.query != "") { Settings.query = ""; }
+                else if (root.page == 5 && Settings.game-open && keys.has-focus) { Settings.close-game(); }
+                keys.focus();
+                return accept;
+            }
+            if (root.confirming || Settings.asking || Library.dialog != 0) { return reject; }
+            if (Settings.capturing != 0) {
+                root.capture-hotkey(event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
+                return accept;
+            }
+            if (root.page != 0 && root.page != 6 && event.modifiers.control && (event.text == "f" || event.text == "F")) { Settings.search-asked += 1; return accept; }
+            if (root.page == 0 && event.modifiers.control) {
+                if (event.text == "a" || event.text == "A") { Library.select-all(); return accept; }
+                if (event.text == "f" || event.text == "F") { Library.search-asked += 1; return accept; }
+            }
+            if (root.page == 0 && !event.modifiers.control && !event.modifiers.alt) {
+                if (event.text == Key.LeftArrow) { Library.asked-direction = 0; return accept; }
+                if (event.text == Key.RightArrow) { Library.asked-direction = 1; return accept; }
+                if (event.text == Key.UpArrow) { Library.asked-direction = 2; return accept; }
+                if (event.text == Key.DownArrow) { Library.asked-direction = 3; return accept; }
+                if (event.text == Key.Home) { Library.asked-direction = 4; return accept; }
+                if (event.text == Key.End) { Library.asked-direction = 5; return accept; }
+            }
+            if (root.page == 6 && !event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == Key.Space) { if (!event.repeat) { Editor.toggle(); } return accept; }
+                if (event.text == Key.LeftArrow) { Editor.seek-to(Editor.position - 5); return accept; }
+                if (event.text == Key.RightArrow) { Editor.seek-to(Editor.position + 5); return accept; }
+                if (event.text == "," || event.text == ".") { if (!event.repeat) { Editor.step(event.text == "."); } return accept; }
+                if (event.text == "m" || event.text == "M") { if (!event.repeat) { Editor.mute(); } return accept; }
+                if (event.text == "f" || event.text == "F") { if (!event.repeat && Editor.duration > 0) { Editor.full = !Editor.full; } return accept; }
+                if (event.text == Key.F2) { if (!Editor.full) { Editor.act("rename"); } return accept; }
+                if (Editor.full) {
+                    // While the controls are hidden, Tab would go to one that cannot be seen.
+                    let hidden = Editor.playing && !Editor.awake;
+                    Editor.wakes += 1;
+                    return hidden && (event.text == Key.Tab || event.text == Key.Backtab) ? accept : reject;
+                }
+                if (event.text == "e" || event.text == "E") { if (Editor.duration > 0) { Editor.editing = true; } return accept; }
+                if (event.text == "i" || event.text == "I") { Editor.mark-here(false); return accept; }
+                if (event.text == "o" || event.text == "O") { Editor.mark-here(true); return accept; }
+                if (Editor.editing) {
+                    if (event.text == "n" || event.text == "N") { Editor.new-part(); return accept; }
+                    if (event.text == "s" || event.text == "S") { Editor.split-part(); return accept; }
+                    if ((event.text == "l" || event.text == "L") && Editor.marked) { if (!event.repeat) { Editor.set-looping(!Editor.looping); } return accept; }
+                    if (event.text == Key.Delete) { Editor.remove-part(-1); return accept; }
+                    if (event.text == "+" || event.text == "=") { Editor.zoom-here(1 / 1.5); return accept; }
+                    if (event.text == "-") { Editor.zoom-here(1.5); return accept; }
+                    if (event.text == "0") { Editor.show(0, Editor.duration); return accept; }
+                }
+            }
+            if (event.text == Key.F5 && root.page == 0) { root.refresh-library(); return accept; }
+            return reject;
+        }
+
+        // Beside the files too, the next plain click ends a selection.
+        TouchArea { clicked => { if (root.page == 0 && Library.selecting && !Library.ticking) { Library.end-selection(); } } }
+        HorizontalLayout {
+            // Placed by hand, so that the sidebars can depend on the size of the window.
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 100%;
+            if !Editor.full: MainSidebar {
+                width: root.sidebar-width;
+                small: root.sidebar-small;
+                fixed: root.sidebar-fixed;
+                library: root.page == 0 || root.page == 6;
+                toggle-size => { root.set-sidebar-collapsed(!root.sidebar-collapsed); }
+                open-library(keyboard) => { root.keep-focus = keyboard && root.page != 0; root.navigate(0); }
+                open-settings(keyboard) => { root.keep-focus = keyboard && root.page != root.settings-page; root.navigate(root.settings-page); }
+                StorageCard {
+                    small: root.sidebar-small;
+                    ring: Settings.storage-ring;
+                    used: root.storage-used;
+                    left: root.storage-left;
+                    share: root.storage-share;
+                    other: root.storage-other;
+                    nearly-full: root.storage-nearly-full;
+                    clicked => { root.keep-focus = self.focused && root.page != 8; root.navigate(8); }
+                }
+                StateCard {
+                    small: root.sidebar-small;
+                    state: root.state;
+                    detail: root.state-detail;
+                    online: Settings.online;
+                    starting: Settings.starting;
+                    capturing: root.capturing;
+                    recording: root.recording;
+                    can-save: root.can-save;
+                    lost-focus => { keys.focus(); }
+                    start-engine => { root.start-engine(); }
+                    start-capture => { root.start-capture(); }
+                    save-replay => { root.save-replay(); }
+                    toggle-recording => { root.toggle-recording(); }
+                }
+            }
+            if !Editor.full: Divider { }
+            if root.page != 6: Rectangle {
+                width: 204px;
+                background: Theme.side;
+                if root.page == 0: ScrollView {
+                    VerticalLayout {
+                        width: 204px;
+                        padding: 8px;
+                        padding-top: 10px;
+                        padding-bottom: 10px;
+                        LibrarySidebar { }
+                    }
+                }
+                if root.page != 0: ScrollView {
+                    SettingsSidebar { width: 204px; page: root.page; navigate(page, keyboard) => { root.keep-focus = keyboard && root.page != page; root.navigate(page); } }
+                }
+            }
+            if root.page != 6: Divider { }
+
+            if root.page == 0: LibraryPage {
+                spare: root.sidebar-collapsed && !root.sidebar-fixed ? root.sidebar-open - 54px : 0px;
+                horizontal-stretch: 1;
+                note: root.note;
+                notice: root.notice;
+                saving: Editor.saving;
+                progress: Editor.progress;
+                cancel-saving => { Editor.cancel(); }
+                lost-focus => { keys.focus(); }
+                refresh => { root.refresh-library(); }
+                open-folder => { root.open-library-folder(); }
+                open-storage => { root.navigate(8); }
+            }
+            if root.page == 6: PlayerPage {
+                horizontal-stretch: 1;
+                note: root.note;
+                notice: root.notice;
+                back => { root.navigate(0); }
+                release-focus => { keys.focus(); }
+            }
+            if root.page != 0 && root.page != 6: SettingsPage {
+                horizontal-stretch: 1;
+                page: root.page;
+                note: root.note;
+                notice: root.notice;
+            }
+        }
+
+        // While a shortcut waits for its keys, a mouse button is one for push to talk; a click cancels.
+        if Settings.capturing != 0: TouchArea {
+            pointer-event(event) => {
+                if (event.kind != PointerEventKind.down) { return; }
+                if (event.button == PointerEventButton.middle) { root.capture-hotkey("Mouse3", false, false, false, false); }
+                else if (event.button == PointerEventButton.back) { root.capture-hotkey("Mouse4", false, false, false, false); }
+                else if (event.button == PointerEventButton.forward) { root.capture-hotkey("Mouse5", false, false, false, false); }
+                else { Settings.capturing = 0; }
+            }
+        }
+
+        if Library.dialog != 0: LibraryDialogs {
+            ask-tracks: root.export-audio == 0;
+            merge <=> root.export-merge;
+            limit <=> root.export-limit;
+            closed => { root.give-back(); }
+        }
+
+        if Settings.asking: Question {
+            title: Settings.question;
+            detail: Settings.question-detail;
+            yes: Settings.question-yes;
+            answer(yes) => { Settings.answer(yes); }
+        }
+
+        if root.confirming: Question {
+            title: root.confirm-title;
+            detail: root.confirm-name;
+            yes: "Move to Recycle Bin";
+            answer(yes) => { root.answer-delete(yes); }
+        }
+    }
+}

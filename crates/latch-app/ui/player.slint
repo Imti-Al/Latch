@@ -1,0 +1,282 @@
+import { ScrollView } from "std-widgets.slint";
+import { Bubble, Button, Divider, IconButton, Press, Separator, Slider } from "../../latch-shared/ui/controls.slint";
+import { Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+import { Editor } from "editor.slint";
+import { ExportPanel } from "export.slint";
+import { Timeline } from "timeline.slint";
+
+/// The speaker; its slider appears while the pointer is over it or the keyboard is in it.
+component Volume inherits TouchArea {
+    property <bool> open: self.has-hover || self.pressed || level.focused || speaker.focused;
+    width: 30px + slider.space;
+    height: 30px;
+    mouse-cursor: default;
+    scroll-event(event) => {
+        if (event.delta-y == 0) { return reject; }
+        Editor.set-volume(Editor.volume + (event.delta-y > 0 ? 0.05 : -0.05));
+        return accept;
+    }
+    speaker := IconButton {
+        x: 0;
+        text: Editor.volume > 0 ? "Mute playback" : "Unmute playback";
+        hint: "Playback volume (M). Does not change the saved file";
+        icon: Editor.volume > 0 ? Icons.volume : Icons.muted;
+        clicked => { Editor.leave-field(); Editor.mute(); }
+    }
+    slider := Rectangle {
+        property <length> space: root.open ? 98px : 0px;
+        animate space { duration: 120ms; }
+        x: 32px;
+        width: max(0px, self.space - 2px);
+        clip: true;
+        level := Slider { x: 2px; width: 90px; name: "Playback volume"; value: Editor.volume; picked(volume) => { Editor.leave-field(); Editor.set-volume(volume); } }
+    }
+}
+
+component Tool inherits IconButton {
+    in property <string> keys;
+    hint: root.text + (root.keys != "" ? " (" + root.keys + ")" : "");
+}
+
+component BaseControls inherits HorizontalLayout {
+    spacing: 6px;
+    Tool { text: Editor.playing ? "Pause" : "Play"; keys: "Space"; icon: Editor.playing ? Icons.pause : Icons.play; clicked => { Editor.leave-field(); Editor.toggle(); } }
+    Volume { }
+    HorizontalLayout {
+        padding-left: 6px;
+        Text { text: Editor.clock(Editor.position) + " / " + Editor.clock(Editor.duration); color: Theme.dim; font-size: Theme.font; vertical-alignment: center; min-width: 78px; }
+    }
+}
+
+component PartControls inherits HorizontalLayout {
+    property <bool> ready: Editor.duration > 0;
+    spacing: 6px;
+    alignment: start;
+    Button { text: "Start"; accessible-label: "Start here"; hint: "Start the part here (I)"; enabled: root.ready; clicked => { Editor.leave-field(); Editor.mark-here(false); } }
+    Button { text: "End"; accessible-label: "End here"; hint: "End the part here (O)"; enabled: root.ready; clicked => { Editor.leave-field(); Editor.mark-here(true); } }
+    Tool { text: "New part"; keys: "N"; icon: Icons.plus; enabled: root.ready; clicked => { Editor.leave-field(); Editor.new-part(); } }
+    Tool { text: "Split here"; keys: "S"; icon: Icons.split; enabled: root.ready && (Editor.can-split || !Editor.marked); clicked => { Editor.leave-field(); Editor.split-part(); } }
+    Tool { text: "Remove part"; keys: "Del"; icon: Icons.delete; enabled: Editor.marked; clicked => { Editor.leave-field(); Editor.remove-part(-1); } }
+    Tool { text: Editor.looping ? "Stop repeating" : "Repeat the part"; keys: "L"; icon: Icons.loop; active: Editor.looping; enabled: Editor.marked; clicked => { Editor.leave-field(); Editor.set-looping(!Editor.looping); } }
+}
+
+component ViewControls inherits HorizontalLayout {
+    in property <bool> edit;
+    in property <bool> with-export;
+    property <bool> zoomed: Editor.span < Editor.duration;
+    spacing: 6px;
+    alignment: end;
+    if root.edit: HorizontalLayout {
+        Tool { text: "Zoom out"; keys: "- or the mouse wheel"; icon: Icons.minus; enabled: root.zoomed; clicked => { Editor.leave-field(); Editor.zoom-here(1.5); } }
+        Press {
+            text: "Fit";
+            accessible-label: "Show the whole recording";
+            hint: "Show the whole recording (0)";
+            width: 30px;
+            border-radius: Theme.radius;
+            enabled: root.zoomed;
+            opacity: self.enabled ? 1 : Theme.disabled-opacity;
+            background: self.hover ? Theme.raised : transparent;
+            clicked => { Editor.leave-field(); Editor.show(0, Editor.duration); }
+            Text { text: "Fit"; color: Theme.dim; font-size: Theme.small; accessible-role: none; }
+        }
+        Tool { text: "Zoom in"; keys: "+ or the mouse wheel"; icon: Icons.plus; enabled: Editor.span > 1; clicked => { Editor.leave-field(); Editor.zoom-here(1 / 1.5); } }
+    }
+    if root.with-export: Button { text: "Export..."; accessible-label: "Export"; hint: "Choose how to save"; primary: true; clicked => { Editor.leave-field(); Editor.side = true; Editor.tab = 0; Editor.side-changed(true); } }
+    Tool { text: Editor.full ? "Leave fullscreen" : "Fullscreen"; keys: Editor.full ? "F or Esc" : "F"; icon: Icons.fullscreen; enabled: Editor.duration > 0; clicked => { Editor.leave-field(); Editor.full = !Editor.full; } }
+}
+
+component Tab inherits Press {
+    in property <bool> on;
+    horizontal-stretch: 1;
+    height: 30px;
+    border-radius: Theme.radius;
+    background: root.on ? Theme.soft : root.hover ? Theme.raised : transparent;
+    accessible-checkable: true;
+    accessible-checked: root.on;
+    Text { text: root.text; color: root.on || root.hover ? Theme.text : Theme.dim; font-size: Theme.font; accessible-role: none; }
+}
+
+component DetailsPanel inherits ScrollView {
+    VerticalLayout {
+        width: root.visible-width;
+        padding-left: 14px;
+        padding-right: 14px;
+        padding-bottom: 12px;
+        spacing: 7px;
+        alignment: start;
+        for row in Editor.details: HorizontalLayout {
+            spacing: 8px;
+            accessible-role: text;
+            accessible-label: row.name + ": " + row.value;
+            Text { text: row.name; width: 76px; color: Theme.dim; font-size: Theme.font; accessible-role: none; }
+            Text { text: row.value; color: Theme.text; font-size: Theme.font; wrap: word-wrap; min-width: 0px; horizontal-stretch: 1; accessible-role: none; }
+        }
+        Rectangle { height: 2px; }
+        VerticalLayout {
+            spacing: 6px;
+            Button { text: "Favourite"; accessible-label: Editor.favourite ? "Remove from favourites" : "Favourite"; icon: Icons.star; icon-colour: Editor.favourite ? Theme.favourite : Theme.text; clicked => { Editor.act("favourite"); } }
+            Button { text: "Rename"; hint: "Rename (F2)"; icon: Icons.rename; clicked => { Editor.act("rename"); } }
+            Button { text: "Show in folder"; icon: Icons.folder; clicked => { Editor.act("reveal"); } }
+            Button { text: "Open in default app"; icon: Icons.play; clicked => { Editor.act("open"); } }
+            Button { text: "Delete"; hint: "Move to the Recycle Bin"; icon: Icons.delete; clicked => { Editor.act("delete"); } }
+        }
+    }
+}
+
+export component PlayerPage inherits Rectangle {
+    /// Of the last action here.
+    in property <string> note;
+    in property <string> notice;
+    callback back;
+    /// The keyboard goes back to the window.
+    callback release-focus;
+
+    property <bool> edit: Editor.editing && !Editor.full;
+    property <bool> with-side: Editor.side && !Editor.full;
+    property <bool> low: self.height < 640px;
+    property <length> head: Editor.full ? 0px : self.low ? 42px : 50px;
+    property <length> side-width: !self.with-side ? 0px : self.width < 940px ? 246px : 287px;
+    property <length> gap: self.low ? 6px : 8px;
+    property <length> margin: Editor.full ? 0px : Theme.pad;
+    property <length> room: max(0px, self.width - self.side-width - 2 * self.margin);
+    property <bool> with-export: self.edit && !(self.with-side && Editor.tab == 0);
+    /// The controls do not fit next to each other with the volume open.
+    property <bool> two-rows: self.edit && self.room < (self.with-export ? 760px : 660px);
+    init => { Editor.awake = true; }
+    function wake() { Editor.awake = true; idle.restart(); }
+    property <int> wakes: Editor.wakes;
+    changed wakes => { root.wake(); }
+    clip: true;
+    background: Editor.full ? #000000 : transparent;
+
+    idle := Timer { interval: 2500ms; running: Editor.full && Editor.playing && Editor.awake; triggered => { if (!dock-area.has-hover) { Editor.awake = false; root.release-focus(); } } }
+    Timer { interval: 500ms; running: Editor.playing; triggered => { Editor.check-visible(); } }
+
+    if !Editor.full: HorizontalLayout {
+        x: Theme.pad;
+        y: 0;
+        width: parent.width - 2 * Theme.pad;
+        height: root.head;
+        spacing: 10px;
+        VerticalLayout { alignment: center; Tool { text: "Back to library"; keys: "Esc"; icon: Icons.back; clicked => { root.back(); } } }
+        Text { text: Editor.title; color: Theme.text; font-size: Theme.title; font-weight: 600; vertical-alignment: center; overflow: elide; }
+        Text { text: Editor.subtitle; color: Theme.dim; font-size: Theme.small; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+        VerticalLayout {
+            alignment: center;
+            if Editor.editing: Button { text: "Done"; accessible-label: "Done editing"; hint: "Leave editing (Esc)"; clicked => { root.release-focus(); Editor.editing = false; } }
+            if !Editor.editing: Button { text: "Edit"; hint: "Edit (E)"; icon: Icons.edits; primary: true; enabled: Editor.duration > 0; clicked => { root.release-focus(); Editor.editing = true; } }
+        }
+        VerticalLayout { alignment: center; Tool { text: Editor.side ? "Hide the side panel" : "Show the side panel"; icon: Icons.panel; active: Editor.side; clicked => { root.release-focus(); Editor.side = !Editor.side; Editor.side-changed(Editor.side); } } }
+    }
+
+    // As tall as its width needs, so that the timeline sits directly below.
+    view := Rectangle {
+        x: root.margin;
+        y: root.head;
+        width: root.room;
+        height: Editor.full ? root.height : max(0px, min(self.width / max(Editor.aspect, 0.1), root.height - root.head - dock.preferred-height - root.gap - 12px));
+        border-radius: Editor.full ? 0px : 8px;
+        clip: true;
+        background: #000000;
+        init => { Editor.resized(self.width, self.height); }
+        changed width => { Editor.resized(self.width, self.height); }
+        changed height => { Editor.resized(self.width, self.height); }
+        Image { width: 100%; height: 100%; source: Editor.picture; image-fit: contain; }
+        TouchArea {
+            mouse-cursor: Editor.full && !Editor.awake ? none : pointer;
+            changed mouse-x => { root.wake(); }
+            changed mouse-y => { root.wake(); }
+            clicked => { root.release-focus(); Editor.toggle(); }
+            scroll-event(event) => {
+                if (event.delta-y == 0) { return reject; }
+                Editor.set-volume(Editor.volume + (event.delta-y > 0 ? 0.05 : -0.05));
+                Editor.say("Playback " + round(Editor.volume * 100) + " %", self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                return accept;
+            }
+        }
+        // Not in the layout, so that the picture keeps its size.
+        if root.note != "" || root.notice != "": Rectangle {
+            y: parent.height - self.height - (Editor.full ? 110px : 12px);
+            width: min(parent.width - 24px, message.preferred-width + 24px);
+            height: message-box.preferred-height;
+            border-radius: Theme.radius;
+            border-width: 1px;
+            border-color: Theme.line;
+            background: Theme.surface;
+            message-box := VerticalLayout {
+                padding: 8px;
+                padding-left: 12px;
+                padding-right: 12px;
+                message := Text { text: root.notice != "" ? root.notice : root.note; color: root.notice != "" ? Theme.warning : Theme.text; font-size: Theme.font; wrap: word-wrap; min-width: 0px; horizontal-alignment: center; }
+            }
+        }
+    }
+
+    dock-area := TouchArea {
+        x: root.margin;
+        y: Editor.full ? root.height - self.height : view.y + view.height + root.gap;
+        width: root.room;
+        height: dock.preferred-height;
+        mouse-cursor: default;
+        visible: !Editor.full || Editor.awake || !Editor.playing;
+        changed has-hover => { root.wake(); }
+        if Editor.full: Rectangle { background: Theme.background; Separator { y: 0; } }
+        dock := VerticalLayout {
+            padding: Editor.full ? 10px : 0px;
+            padding-left: Editor.full ? Theme.pad : 0px;
+            padding-right: self.padding-left;
+            spacing: root.gap;
+            Timeline { edit: root.edit; low: root.low; }
+            HorizontalLayout {
+                height: 30px;
+                spacing: 12px;
+                // Only the space between the groups grows, so that the buttons stay where they are at any width.
+                BaseControls { horizontal-stretch: 0; }
+                if root.edit && !root.two-rows: PartControls { horizontal-stretch: 0; }
+                Rectangle { horizontal-stretch: 1; }
+                ViewControls { horizontal-stretch: 0; edit: root.edit; with-export: root.with-export; }
+            }
+            if root.two-rows: HorizontalLayout {
+                height: 30px;
+                alignment: start;
+                PartControls { }
+            }
+        }
+    }
+
+    if root.with-side: Rectangle {
+        x: parent.width - self.width;
+        y: root.head;
+        width: root.side-width;
+        height: parent.height - self.y;
+        background: Theme.side;
+        TouchArea { clicked => { root.release-focus(); } }
+        VerticalLayout {
+            padding-top: 12px;
+            spacing: 12px;
+            HorizontalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                spacing: 4px;
+                if Editor.editing: Tab { text: "Export"; accessible-label: "Export options"; on: Editor.tab == 0; clicked => { root.release-focus(); Editor.tab = 0; } }
+                if Editor.editing: Tab { text: "Details"; on: Editor.tab == 1; clicked => { root.release-focus(); Editor.tab = 1; } }
+                if !Editor.editing: Text { text: "Details"; color: Theme.text; font-size: Theme.card-heading; font-weight: 600; height: 22px; vertical-alignment: center; }
+            }
+            if Editor.editing && Editor.tab == 0: ExportPanel { vertical-stretch: 1; release-focus => { root.release-focus(); } }
+            if !Editor.editing || Editor.tab == 1: DetailsPanel { vertical-stretch: 1; }
+        }
+        Divider { x: 0; }
+    }
+
+    property <int> tips: Editor.tips;
+    property <bool> tip-shown;
+    changed tips => { root.tip-shown = true; tip-timer.restart(); }
+    tip-timer := Timer { interval: 900ms; running: root.tip-shown; triggered => { root.tip-shown = false; } }
+    if root.tip-shown: Bubble {
+        x: clamp(Editor.tip-x - root.absolute-position.x + 14px, 4px, root.width - self.width - 6px);
+        y: max(4px, Editor.tip-y - root.absolute-position.y - 30px);
+        text: Editor.tip;
+    }
+}

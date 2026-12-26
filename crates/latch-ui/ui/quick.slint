@@ -1,0 +1,126 @@
+component Action inherits Rectangle {
+    in property <string> text;
+    in property <bool> primary: false;
+    in property <bool> enabled: true;
+    callback clicked;
+    height: 30px;
+    border-radius: 4px;
+    background: !enabled ? #1d2025 : primary ? (touch.pressed ? #2b6cb0 : touch.has-hover ? #3b82c4 : #3274b8) : (touch.pressed ? #2a2e35 : touch.has-hover ? #30353d : #262a31);
+    Text {
+        text: root.text;
+        color: root.enabled ? #e6e8eb : #6b7280;
+        vertical-alignment: center;
+        horizontal-alignment: center;
+    }
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
+component Level inherits Rectangle {
+    in property <string> name;
+    in property <float> level;
+    in property <string> note;
+    in property <bool> connected;
+    height: 16px;
+    HorizontalLayout {
+        spacing: 8px;
+        Text { text: root.name; color: #9aa3ad; font-size: 12px; width: 52px; vertical-alignment: center; }
+        Rectangle {
+            border-radius: 2px;
+            background: #20242a;
+            Rectangle {
+                x: 0;
+                width: parent.width * root.level;
+                border-radius: 2px;
+                background: root.level > 0.92 ? #e5534b : #3fb950;
+            }
+        }
+        Text {
+            text: root.note;
+            color: root.connected ? #9aa3ad : #d29922;
+            font-size: 11px;
+            width: 64px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component Quick inherits Window {
+    title: "Latch";
+    width: 300px;
+    background: #16181c;
+    default-font-size: 13px;
+
+    in property <bool> online;
+    in property <string> headline;
+    in property <string> detail;
+    in property <bool> capturing;
+    in property <bool> replay-on;
+    in property <string> replay-text;
+    in property <bool> can-save;
+    in property <bool> recording;
+    in property <string> recording-text;
+    in property <float> system-level;
+    in property <string> system-note;
+    in property <bool> system-connected: true;
+    in property <float> mic-level;
+    in property <string> mic-note;
+    in property <bool> mic-connected: true;
+    in property <string> error;
+
+    callback save-replay;
+    callback toggle-replay;
+    callback toggle-recording;
+    callback start-engine;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+        VerticalLayout {
+            spacing: 2px;
+            Text { text: root.headline; color: #e6e8eb; font-size: 15px; font-weight: 600; overflow: elide; }
+            Text { text: root.detail; color: #9aa3ad; font-size: 12px; overflow: elide; }
+        }
+        if !root.online: Action {
+            text: "Start engine";
+            primary: true;
+            clicked => { root.start-engine(); }
+        }
+        if root.online: VerticalLayout {
+            spacing: 8px;
+            Action {
+                text: root.replay-on ? "Instant Replay: on (" + root.replay-text + ")" : "Instant Replay: off";
+                enabled: root.capturing;
+                clicked => { root.toggle-replay(); }
+            }
+            Action {
+                text: "Save replay";
+                primary: true;
+                enabled: root.can-save;
+                clicked => { root.save-replay(); }
+            }
+            Action {
+                text: root.recording ? "Stop recording  " + root.recording-text : "Start recording";
+                enabled: root.capturing;
+                clicked => { root.toggle-recording(); }
+            }
+            VerticalLayout {
+                padding-top: 4px;
+                spacing: 6px;
+                Level { name: "System"; level: root.system-level; note: root.system-note; connected: root.system-connected; }
+                Level { name: "Mic"; level: root.mic-level; note: root.mic-note; connected: root.mic-connected; }
+            }
+        }
+        if root.error != "": Text {
+            text: root.error;
+            color: #d29922;
+            font-size: 11px;
+            wrap: word-wrap;
+            max-height: 48px;
+            overflow: elide;
+        }
+    }
+}

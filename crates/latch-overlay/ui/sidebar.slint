@@ -1,0 +1,439 @@
+import { ScrollView } from "std-widgets.slint";
+import { Button, Card, Chips, Dropdown, Heading, IconButton, ListRow, Note, TextField } from "../../latch-shared/ui/controls.slint";
+import { Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+import { Foot, Group, KeyRow, LevelRow, Row, StackedRow, StateCard, SwitchRow } from "widgets.slint";
+
+export { Theme }
+
+export enum Connection { connecting, online, offline }
+
+export component Sidebar inherits Window {
+    title: "Latch Sidebar";
+    no-frame: true;
+    always-on-top: true;
+    // Preferred only: explicit root dimensions would make Slint keep 720px after Win32 docks us.
+    preferred-width: 380px;
+    preferred-height: 720px;
+    background: Theme.background;
+    default-font-size: Theme.font;
+
+    /// 0 main, 1 list of settings, 2 shortcuts, 4 general, 5 audio, 6 quality and replay, 7 storage, 8 capture,
+    /// 9 notifications
+    in-out property <int> page: 0;
+    in property <string> page-title: "Latch";
+    /// Docked at the right edge of the screen instead of the left one.
+    in property <bool> right-side;
+    in property <Connection> connection;
+    property <bool> online: root.connection == Connection.online;
+    in property <string> headline;
+    in property <string> detail;
+    /// The last failure in the engine, until it is over.
+    in property <string> problem;
+    in property <bool> capturing;
+    in property <bool> replay-on;
+    in property <bool> can-save;
+    in property <bool> recording;
+    /// 0 any game, 1 window, 2 foreground, 3 display
+    in property <int> mode;
+    in property <[string]> picker-model;
+    in-out property <int> picker-index;
+    in property <string> target-note;
+    in property <bool> target-warn;
+    /// What went wrong with the last action.
+    in-out property <string> notice;
+
+    /// A command is on its way to the engine.
+    in-out property <bool> sending;
+    in property <bool> config-loaded;
+    in-out property <bool> config-busy;
+    in-out property <string> config-note;
+    /// The settings were read at least once.
+    property <bool> known: root.microphone-mode >= 0;
+    property <bool> ready: root.online && root.config-loaded && !root.config-busy;
+    in property <[string]> monitor-model;
+    in-out property <int> monitor-index;
+    in property <bool> notifications;
+    in property <bool> overlay-notifications;
+    /// In the order of `NotificationGroup::ALL`.
+    in property <[bool]> notification-types;
+    /// Index in `NotificationPosition::ALL`.
+    in-out property <int> notification-position;
+    /// The seconds less one.
+    in-out property <int> notification-seconds;
+    in property <bool> recording-includes-replay;
+    in property <bool> audio-system;
+    in property <bool> audio-mixed;
+    in property <[string]> system-devices;
+    in-out property <int> system-device;
+    in property <float> system-level;
+    in property <string> system-level-text;
+    in property <[string]> microphone-devices;
+    in-out property <int> microphone-device;
+    in property <float> microphone-level;
+    in property <string> microphone-level-text;
+    in-out property <string> bitrate-text;
+    in-out property <string> replay-seconds-text;
+    in-out property <string> replay-memory-text;
+    in-out property <string> output-directory;
+    /// Save replay, record, replay, sidebar, screenshot, push to talk.
+    in property <[string]> hotkeys;
+    /// 0 always on, 1 push to talk, 2 off; -1 not known yet
+    in property <int> microphone-mode: -1;
+    /// The shortcut that waits for its keys, counted from 1.
+    in-out property <int> hotkey-capture: 0;
+
+    callback dismiss;
+    callback back;
+    callback navigate(int);
+    callback toggle-replay;
+    callback save-replay;
+    callback toggle-recording;
+    callback toggle-capture;
+    callback take-screenshot;
+    callback set-microphone-mode(int);
+    callback set-mode(int);
+    callback pick(int);
+    callback set-flag(int, bool);
+    callback set-side(int);
+    callback pick-monitor(int);
+    callback pick-position(int);
+    callback pick-seconds(int);
+    callback save-video(string, string, string);
+    callback pick-device(bool, int);
+    callback save-output(string);
+    callback open-output(string);
+    callback capture-hotkey(int, string, bool, bool, bool, bool);
+
+    function capture-key(shortcut: int) {
+        keys.focus();
+        root.hotkey-capture = shortcut;
+        root.notice = "";
+        root.config-note = "Press the new keys. Esc cancels.";
+    }
+    function apply-video() { root.save-video(root.bitrate-text, root.replay-seconds-text, root.replay-memory-text); }
+
+    // A control that goes away must not take the keyboard with it.
+    changed page => { view.content-y = 0; root.picker-focused = false; keys.focus(); }
+    changed connection => { keys.focus(); }
+    property <bool> picker-focused;
+    changed mode => {
+        if (root.picker-focused && root.mode != 1 && root.mode != 3) {
+            root.picker-focused = false;
+            keys.focus();
+        }
+    }
+    changed capturing => { if (root.page == 0) { keys.focus(); } }
+
+    keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        focus-on-tab-navigation: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (root.hotkey-capture != 0) {
+                    root.hotkey-capture = 0;
+                    root.notice = "";
+                    root.config-note = "Shortcut unchanged.";
+                } else {
+                    root.dismiss();
+                }
+                return accept;
+            }
+            if (root.hotkey-capture != 0) {
+                root.capture-hotkey(root.hotkey-capture, event.text, event.modifiers.control, event.modifiers.alt, event.modifiers.shift, event.modifiers.meta);
+                return accept;
+            }
+            // The text below the last control of a page, too.
+            if (event.text == Key.PageDown || event.text == Key.PageUp) {
+                view.content-y = clamp(view.content-y + (event.text == Key.PageUp ? 1 : -1) * view.height * 0.8, min(0px, view.height - view.content-height), 0px);
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            HorizontalLayout {
+                padding: 14px;
+                padding-bottom: 8px;
+                spacing: 10px;
+                if root.page != 0: IconButton { text: "Back"; icon: Icons.back; clicked => { root.back(); } }
+                Text {
+                    text: root.page-title;
+                    color: Theme.text;
+                    font-size: Theme.title;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    overflow: elide;
+                    horizontal-stretch: 1;
+                }
+                IconButton { text: "Close"; icon: Icons.close; clicked => { root.dismiss(); } }
+            }
+
+            view := ScrollView {
+                VerticalLayout {
+                    alignment: start;
+                    // Room for the focus ring at the top.
+                    padding: 14px;
+                    padding-top: 4px;
+                    spacing: 12px;
+
+                    if root.page == 0 || !root.online: StateCard {
+                        state: root.connection == Connection.connecting ? "Connecting to Latch..." : root.online ? root.headline : "Latch is not running";
+                        detail: root.connection == Connection.connecting ? "This takes a moment." : root.online ? root.detail
+                            : "Nothing is recorded, and settings cannot be changed. Open the Latch app to start it, then open this sidebar again.";
+                        dot: !root.online ? Theme.faint : root.recording ? Theme.recording : root.capturing ? Theme.ok : Theme.faint;
+                        if root.online && !root.capturing: Button { text: "Start capture"; icon: Icons.play; primary: true; enabled: !root.sending; clicked => { root.toggle-capture(); } }
+                        if root.online && root.capturing: Button { text: "Save replay"; icon: Icons.save; primary: true; enabled: root.can-save && !root.sending; clicked => { root.save-replay(); } }
+                        if root.online && root.capturing: HorizontalLayout {
+                            spacing: 8px;
+                            Button { horizontal-stretch: 1; preferred-width: 1px; text: root.recording ? "Stop recording" : "Record"; icon: Icons.record; icon-colour: Theme.recording; enabled: !root.sending; clicked => { root.toggle-recording(); } }
+                            Button { horizontal-stretch: 1; preferred-width: 1px; text: "Stop capture"; enabled: !root.sending; clicked => { root.toggle-capture(); } }
+                        }
+                        if root.online && root.problem != "" && root.problem != root.notice: Note { text: "Last problem: " + root.problem; warn: true; }
+                    }
+
+                    if root.page == 0 && root.online: Card {
+                        SwitchRow {
+                            first: true;
+                            name: "Instant replay";
+                            explanation: !root.capturing ? "Can be switched while a program is captured." : root.replay-on ? "Holds what just happened in memory." : "Off. Nothing is held.";
+                            checked: root.replay-on;
+                            enabled: root.capturing && !root.sending;
+                            toggled => { root.toggle-replay(); }
+                        }
+                        Row {
+                            name: "Microphone";
+                            Chips { label: "Microphone"; options: ["Always on", "Push to talk", "Off"]; selected: root.microphone-mode; enabled: root.ready; picked(mode) => { root.set-microphone-mode(mode); } }
+                        }
+                    }
+                    if root.page == 0 && root.online: Button { text: "Take screenshot"; icon: Icons.screenshot; enabled: !root.sending; clicked => { root.take-screenshot(); } }
+
+                    if root.page > 1 && root.page != 8 && root.online && !root.known: Note { text: root.notice == "" ? "Reading the settings..." : "The settings could not be read. Go back and open this page again."; }
+
+                    if root.page == 1: Group {
+                        name: "Recording";
+                        ListRow { text: "Capture"; icon: Icons.capture; clicked => { root.navigate(8); } }
+                        ListRow { text: "Quality and replay"; icon: Icons.settings; clicked => { root.navigate(6); } }
+                        ListRow { text: "Audio"; icon: Icons.microphone; clicked => { root.navigate(5); } }
+                        ListRow { text: "Shortcuts"; icon: Icons.keyboard; clicked => { root.navigate(2); } }
+                    }
+                    if root.page == 1: Group {
+                        name: "Files";
+                        ListRow { text: "Storage"; icon: Icons.storage; clicked => { root.navigate(7); } }
+                    }
+                    if root.page == 1: Group {
+                        name: "App";
+                        ListRow { text: "Notifications"; icon: Icons.notifications; clicked => { root.navigate(9); } }
+                        ListRow { text: "General"; icon: Icons.general; clicked => { root.navigate(4); } }
+                    }
+
+                    if root.page == 2 && root.known: Card {
+                        for shortcut[index] in [
+                            { number: 1, name: "Save replay", about: "Keeps what just happened." },
+                            { number: 2, name: "Start or stop recording", about: "" },
+                            { number: 3, name: "Instant replay on or off", about: "Also starts capture if it is not running." },
+                            { number: 5, name: "Screenshot", about: "" },
+                            { number: 4, name: "Open or close this sidebar", about: "" },
+                            { number: 6, name: "Push to talk (hold)", about: "Used when the microphone is set to Push to talk." },
+                        ]: KeyRow {
+                            first: index == 0;
+                            name: shortcut.name;
+                            explanation: shortcut.about;
+                            keys: root.hotkeys[shortcut.number - 1];
+                            waiting: root.hotkey-capture == shortcut.number;
+                            enabled: root.ready;
+                            clicked => { root.capture-key(shortcut.number); }
+                        }
+                        Foot { text: "Click a shortcut, then press the new keys. It works everywhere at once."; }
+                    }
+
+                    if root.page == 4 && root.known: Card {
+                        Heading { text: "Sidebar"; }
+                        Row {
+                            first: true;
+                            name: "Side";
+                            explanation: "Edge of the screen it opens at.";
+                            Chips { label: "Side"; options: ["Left", "Right"]; selected: root.right-side ? 1 : 0; enabled: root.ready; picked(side) => { root.set-side(side); } }
+                        }
+                        StackedRow {
+                            name: "Monitor";
+                            explanation: "Applies the next time the sidebar opens.";
+                            Dropdown { model: root.monitor-model; current-index <=> root.monitor-index; enabled: root.ready; accessible-label: "Monitor"; selected(value) => { root.pick-monitor(self.current-index); } }
+                        }
+                    }
+
+                    if root.page == 9 && root.known: Card {
+                        SwitchRow { first: true; name: "Show notifications"; explanation: "Saved replays, recordings and errors."; checked: root.notifications; enabled: root.ready; toggled(value) => { root.set-flag(1, value); } }
+                        SwitchRow { name: "Show them over the game"; explanation: "When off, Windows shows them, but not during Do not disturb."; checked: root.overlay-notifications; enabled: root.ready && root.notifications; toggled(value) => { root.set-flag(2, value); } }
+                    }
+                    if root.page == 9 && root.known: Card {
+                        Heading { text: "Which ones"; }
+                        for group[index] in [
+                            { name: "Capture started or ended", about: "" },
+                            { name: "Instant replay on or off", about: "" },
+                            { name: "Replay saved", about: "" },
+                            { name: "Recording started or saved", about: "" },
+                            { name: "Screenshot saved", about: "" },
+                            { name: "Problems", about: "Something failed or was refused." },
+                        ]: SwitchRow {
+                            first: index == 0;
+                            name: group.name;
+                            explanation: group.about;
+                            checked: root.notification-types[index];
+                            enabled: root.ready && root.notifications;
+                            toggled(value) => { root.set-flag(20 + index, value); }
+                        }
+                    }
+                    if root.page == 9 && root.known: Card {
+                        Heading { text: "Over the game"; }
+                        Row {
+                            first: true;
+                            name: "Position";
+                            Dropdown {
+                                width: 150px;
+                                model: ["Top left", "Top centre", "Top right", "Bottom left", "Bottom right"];
+                                current-index <=> root.notification-position;
+                                enabled: root.ready && root.notifications && root.overlay-notifications;
+                                accessible-label: "Position";
+                                selected(value) => { root.pick-position(self.current-index); }
+                            }
+                        }
+                        Row {
+                            name: "Shown for";
+                            Dropdown {
+                                width: 150px;
+                                model: ["1 second", "2 seconds", "3 seconds", "4 seconds", "5 seconds", "6 seconds", "7 seconds", "8 seconds", "9 seconds", "10 seconds", "11 seconds", "12 seconds", "13 seconds", "14 seconds", "15 seconds"];
+                                current-index <=> root.notification-seconds;
+                                enabled: root.ready && root.notifications && root.overlay-notifications;
+                                accessible-label: "Shown for";
+                                selected(value) => { root.pick-seconds(self.current-index); }
+                            }
+                        }
+                    }
+
+                    if root.page == 5 && root.known: Card {
+                        Heading { text: "Game sound"; }
+                        SwitchRow { first: true; name: "Record system sound"; explanation: "Everything you hear."; checked: root.audio-system; enabled: root.ready; toggled(value) => { root.set-flag(4, value); } }
+                        StackedRow {
+                            name: "Device";
+                            Dropdown { model: root.system-devices; current-index <=> root.system-device; enabled: root.ready && root.audio-system; accessible-label: "System sound device"; selected(value) => { root.pick-device(false, self.current-index); } }
+                        }
+                        LevelRow { level: root.system-level; level-text: root.system-level-text; }
+                    }
+                    if root.page == 5 && root.known: Card {
+                        Heading { text: "Microphone"; }
+                        StackedRow {
+                            first: true;
+                            name: "Record microphone";
+                            Chips { label: "Microphone"; options: ["Always on", "Push to talk", "Off"]; selected: root.microphone-mode; enabled: root.ready; picked(mode) => { root.set-microphone-mode(mode); } }
+                        }
+                        StackedRow {
+                            name: "Device";
+                            Dropdown { model: root.microphone-devices; current-index <=> root.microphone-device; enabled: root.ready && root.microphone-mode != 2; accessible-label: "Microphone device"; selected(value) => { root.pick-device(true, self.current-index); } }
+                        }
+                        LevelRow { level: root.microphone-level; level-text: root.microphone-level-text; }
+                    }
+                    if root.page == 5 && root.known: Card {
+                        Heading { text: "Files"; }
+                        StackedRow {
+                            first: true;
+                            name: "Audio tracks in recordings";
+                            explanation: root.audio-mixed ? "Every player plays it. The sources cannot be separated later." : "Each source can be edited on its own. Many players play only the first track.";
+                            Chips { label: "Audio tracks"; options: ["Separate", "One mixed track"]; selected: root.audio-mixed ? 1 : 0; enabled: root.ready; picked(choice) => { root.set-flag(9, choice == 1); } }
+                        }
+                        Foot { text: "Device and track changes apply the next time capture starts."; }
+                    }
+
+                    if root.page == 6 && root.known: Card {
+                        Row {
+                            first: true;
+                            name: "Bitrate";
+                            explanation: "Mbps, 1 to 200";
+                            TextField { width: 90px; text <=> root.bitrate-text; enabled: root.ready; input-type: number; accessible-label: "Bitrate in Mbps"; accepted => { root.apply-video(); } }
+                        }
+                        Row {
+                            name: "Replay length";
+                            explanation: "Seconds";
+                            TextField { width: 90px; text <=> root.replay-seconds-text; enabled: root.ready; input-type: number; accessible-label: "Replay length in seconds"; accepted => { root.apply-video(); } }
+                        }
+                        Row {
+                            name: "Replay memory limit";
+                            explanation: "MB. Replay never uses more, even if it then keeps less.";
+                            TextField { width: 90px; text <=> root.replay-memory-text; enabled: root.ready; input-type: number; accessible-label: "Replay memory limit in MB"; accepted => { root.apply-video(); } }
+                        }
+                        Button { text: "Apply"; accessible-label: "Apply quality and replay"; primary: true; enabled: root.ready; clicked => { root.apply-video(); } }
+                        Foot { text: "Applies the next time capture starts."; }
+                    }
+                    if root.page == 6 && root.known: Card {
+                        SwitchRow { first: true; name: "Recordings include the replay"; explanation: "A new recording starts with what replay already holds."; checked: root.recording-includes-replay; enabled: root.ready; toggled(value) => { root.set-flag(3, value); } }
+                    }
+
+                    if root.page == 7 && root.known: Card {
+                        Heading { text: "Folder"; }
+                        StackedRow {
+                            first: true;
+                            name: "Save to";
+                            explanation: "Empty for Videos\\Latch. One folder per game. Applies the next time capture starts.";
+                            TextField { text <=> root.output-directory; enabled: root.ready; placeholder-text: "Videos\\Latch"; accessible-label: "Folder"; accepted => { root.save-output(root.output-directory); } }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: start;
+                            Button { text: "Apply folder"; primary: true; enabled: root.ready; clicked => { root.save-output(root.output-directory); } }
+                            Button { text: "Open folder"; icon: Icons.folder; enabled: root.ready; clicked => { root.open-output(root.output-directory); } }
+                        }
+                        Foot { text: "The storage limit is set in the Latch app."; }
+                    }
+
+                    if root.page == 8 && root.online: Card {
+                        StackedRow {
+                            first: true;
+                            name: "What is captured";
+                            explanation: root.target-warn ? "" : root.target-note;
+                            warning: root.target-warn ? root.target-note : "";
+                            VerticalLayout {
+                                spacing: 6px;
+                                Chips { label: "Capture"; options: ["Fullscreen game", "Window"]; selected: root.mode; enabled: !root.sending; picked(mode) => { if (mode != root.mode) { root.set-mode(mode); } } }
+                                Chips { label: "Capture"; options: ["App in front", "Display"]; selected: root.mode - 2; enabled: !root.sending; picked(mode) => { if (mode + 2 != root.mode) { root.set-mode(mode + 2); } } }
+                            }
+                        }
+                        if root.mode == 1 || root.mode == 3: StackedRow {
+                            name: root.mode == 1 ? "Window" : "Display";
+                            Dropdown {
+                                model: root.picker-model;
+                                current-index <=> root.picker-index;
+                                enabled: !root.sending;
+                                accessible-label: root.mode == 1 ? "Captured window" : "Captured display";
+                                selected(value) => { root.pick(self.current-index); }
+                                // While it is off `focused` is false, but it still has the keyboard.
+                                changed focused => { if (self.enabled) { root.picker-focused = self.focused; } }
+                                changed enabled => { if (self.enabled) { root.picker-focused = self.focused; } }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if root.config-note != "" || root.notice != "": VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 8px;
+                padding-bottom: root.page == 0 ? 0px : 12px;
+                spacing: 4px;
+                if root.config-note != "": Note { text: root.config-note; max-height: 52px; overflow: elide; }
+                if root.notice != "": Note { text: root.notice; warn: true; max-height: 68px; overflow: elide; }
+            }
+            if root.page == 0: VerticalLayout {
+                padding: 14px;
+                padding-top: 8px;
+                padding-bottom: 10px;
+                ListRow { text: "Settings"; icon: Icons.settings; clicked => { root.navigate(1); } }
+            }
+        }
+
+        // The edge towards the game.
+        Rectangle { x: root.right-side ? 0px : parent.width - self.width; width: 1px; background: Theme.line; }
+    }
+}

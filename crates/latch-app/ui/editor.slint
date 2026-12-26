@@ -1,0 +1,217 @@
+// What the player and its editing mode show and can be asked for. The program keeps the state; the page
+// only shows it (`editor.rs`).
+
+/// A lane of the timeline: an audio track, or all of them together.
+export struct TrackRow { name: string, level: string, percent: float, changed: bool, muted: bool }
+
+/// A part of the recording to save; times in seconds. The rest is for the list in the panel.
+export struct PartRow {
+    from: float, to: float, selected: bool,
+    times: string, length: string,
+    name: string, extension: string, wrong: bool,
+    settings: string,
+}
+
+export struct DetailRow { name: string, value: string }
+
+export global Editor {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <image> picture;
+    /// Width by height of the recording.
+    in property <float> aspect: 16 / 9;
+    in property <bool> playing;
+    in-out property <float> position;
+    in property <float> duration;
+
+    /// The controls for parts, levels and saving are shown.
+    in-out property <bool> editing;
+    in-out property <bool> full;
+    /// The panel on the right, and its page: 0 export, 1 details.
+    in-out property <bool> side: true;
+    in-out property <int> tab;
+    in property <[DetailRow]> details;
+    in property <bool> favourite;
+
+    /// How loud it is played here. Never changes a saved file.
+    in-out property <float> volume: 1;
+    property <float> volume-before: 1;
+
+    /// The time the timeline shows, in seconds.
+    out property <float> from;
+    out property <float> span;
+    /// The sound that is saved or was played, and the rest.
+    in property <image> wave;
+    in property <image> wave-rest;
+    in property <[TrackRow]> tracks;
+    /// There is more than one track, so they can be shown together or apart.
+    in property <bool> several-tracks;
+    in property <bool> combined;
+
+    in property <[PartRow]> parts;
+    in property <bool> marked;
+    /// The selected part.
+    in property <float> mark-from;
+    in property <float> mark-to;
+    in property <string> parts-length;
+    in property <bool> looping;
+    /// The position is inside a part.
+    in property <bool> can-split;
+
+    /// 0 the parts in one file, 1 a file for each part, 2 the whole recording.
+    in property <int> what;
+    in property <bool> per-part;
+    /// The settings of all files or of the selected part.
+    in property <string> part-title;
+    in property <bool> mkv;
+    in property <[string]> limits;
+    in property <int> limit;
+    in property <string> limit-text;
+    in property <[string]> pictures;
+    in property <int> picture-size;
+    in property <bool> separate;
+    /// Of the recording's pictures, if it is not H.264.
+    in property <string> video-format;
+    in property <bool> keep-format;
+    /// The recording is HDR.
+    in property <bool> hdr;
+    /// The choices make an HDR recording SDR.
+    in property <bool> to-sdr;
+    in property <string> name;
+    in property <string> problem;
+    in property <string> expected;
+    in property <string> expected-more;
+    in property <bool> expected-warn;
+    in property <string> export-text;
+    in property <bool> saving;
+    in property <float> progress;
+    in property <string> saving-text;
+    in property <bool> saved;
+    in property <[string]> saved-names;
+    in property <string> saved-more;
+    in property <string> failure;
+
+    /// A value next to the pointer while it is changed, in the window's coordinates.
+    out property <string> tip;
+    out property <length> tip-x;
+    out property <length> tip-y;
+    out property <int> tips;
+
+    callback toggle;
+    callback seek(float);
+    /// To the next (true) or the previous picture.
+    callback step(bool);
+    callback volume-changed(float);
+    callback resized(length, length);
+    callback check-visible;
+    callback editing-changed(bool);
+    callback full-changed(bool);
+    callback side-changed(bool);
+    /// "rename", "delete", "favourite", "reveal" or "open".
+    callback act(string);
+
+    /// Marks the picture shown as the end (true) or the start.
+    callback mark(bool);
+    callback new-part;
+    callback split-part;
+    /// -1 is the selected one.
+    callback remove-part(int);
+    callback select-part(int);
+    callback select-at(float);
+    callback set-looping(bool);
+    /// The end of a part at this time, within the distance; -1 for none.
+    pure callback edge-at(float, float) -> int;
+    callback grab-edge(int);
+    /// Moves the end (`true`) or the start of the selected part, and whether it stays there.
+    callback drag-edge(bool, float, bool);
+
+    callback draw-wave(float, float, length, length);
+    callback combine(bool);
+    /// Lane and change, 1 is 100 %.
+    callback change-level(int, float);
+    callback grab-level(int);
+    /// The change since `grab-level`.
+    callback drag-level(int, float);
+    callback reset-level(int);
+    callback mute-track(int);
+
+    callback pick-what(int);
+    callback pick-per-part(bool);
+    callback pick-format(int);
+    callback pick-limit(int);
+    callback type-limit(string);
+    callback pick-picture(int);
+    callback pick-separate(bool);
+    callback pick-keep-format(bool);
+    callback use-for-all;
+    callback type-name(string);
+    callback type-part-name(int, string);
+    callback panel-shown;
+    callback export;
+    callback cancel;
+    callback again;
+    callback reveal-saved;
+
+    pure callback clock(float) -> string;
+
+    public function seek-to(seconds: float) {
+        if (root.duration > 0) {
+            root.position = clamp(seconds, 0, root.duration);
+            root.seek(root.position);
+        }
+    }
+    /// A text field of the page has the keyboard.
+    in-out property <bool> typing;
+    /// The window takes the keyboard whenever this changes.
+    in-out property <int> keys-asked;
+    /// In fullscreen the controls hide while it plays and the pointer rests.
+    in-out property <bool> awake: true;
+    /// A key was pressed in fullscreen: the controls come back whenever this changes.
+    in-out property <int> wakes;
+    /// For the other controls: letters are shortcuts again, also if the field goes away.
+    public function leave-field() {
+        if (root.typing) {
+            root.typing = false;
+            root.keys-asked += 1;
+        }
+    }
+    public function set-volume(volume: float) {
+        root.volume = clamp(volume, 0, 1);
+        root.volume-changed(root.volume);
+    }
+    public function mute() {
+        if (root.volume > 0) {
+            root.volume-before = root.volume;
+            root.set-volume(0);
+        } else {
+            root.set-volume(root.volume-before);
+        }
+    }
+    /// Also from the plain player.
+    public function mark-here(end: bool) {
+        if (root.duration > 0) {
+            root.editing = true;
+            root.mark(end);
+        }
+    }
+    public function show(from: float, span: float) {
+        root.span = clamp(span, min(1, root.duration), root.duration);
+        root.from = clamp(from, 0, root.duration - root.span);
+    }
+    public function zoom(factor: float, anchor: float) {
+        root.show(anchor - (anchor - root.from) * clamp(root.span * factor, min(1, root.duration), root.duration) / max(root.span, 0.001), root.span * factor);
+    }
+    /// Around the position, if it can be seen.
+    public function zoom-here(factor: float) {
+        root.zoom(factor, root.position >= root.from && root.position <= root.from + root.span ? root.position : root.from + root.span / 2);
+    }
+    public function say(text: string, x: length, y: length) {
+        root.tip = text;
+        root.tip-x = x;
+        root.tip-y = y;
+        root.tips += 1;
+    }
+    public function say-level(lane: int, x: length, y: length) {
+        root.say(root.tracks[lane].name + " " + root.tracks[lane].level, x, y);
+    }
+}

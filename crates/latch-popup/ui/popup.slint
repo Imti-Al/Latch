@@ -1,0 +1,278 @@
+import { ScrollView } from "std-widgets.slint";
+import { Button, Chip, Dropdown, Toggle } from "../../latch-shared/ui/controls.slint";
+import { Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+
+export { Theme }
+
+component Card inherits Rectangle {
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.surface;
+    VerticalLayout {
+        padding: 6px;
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        @children
+    }
+}
+
+export component Popup inherits Window {
+    title: "Latch Popup";
+    no-frame: true;
+    always-on-top: true;
+    /// The size the content is designed for; the window is placed with the same numbers.
+    out property <length> full-width: 320px;
+    out property <length> full-height: 480px;
+    /// The height the monitor has room for. A shorter window scrolls its cards.
+    in property <length> room: root.full-height;
+    width: root.full-width;
+    // Fixed: the window is placed against the taskbar edge, so it must not change size.
+    height: min(root.full-height, root.room);
+    background: Theme.background;
+    default-font-size: Theme.font;
+
+    /// Until the engine answered or failed to.
+    in property <bool> connecting: true;
+    in property <bool> online;
+    in property <bool> starting;
+    /// What is captured, then what is going on.
+    in property <string> headline: "Connecting";
+    in property <string> detail: "Looking for the engine";
+    in property <string> extra;
+    in property <bool> capturing;
+    in property <bool> replay-on;
+    in property <bool> can-save;
+    in property <bool> recording;
+    /// 0 any game, 1 window, 2 foreground, 3 display
+    in-out property <int> mode;
+    in property <[string]> picker-model;
+    in-out property <int> picker-index;
+    in property <string> target-note;
+    in property <bool> target-warn;
+    in property <bool> autostart;
+    in property <bool> app-available: true;
+    /// What the last thing done here answered with.
+    in-out property <string> notice;
+    /// The engine's last problem, gone when the engine clears it.
+    in property <string> problem;
+    /// A command is on its way: no other is sent.
+    in-out property <bool> busy;
+    property <string> message: root.busy ? "Working..." : root.notice != "" ? root.notice : root.problem;
+    property <bool> picker-focused;
+
+    callback toggle-replay;
+    callback save-replay;
+    callback toggle-recording;
+    callback toggle-capture;
+    callback set-mode(int);
+    callback pick(int);
+    callback toggle-autostart;
+    callback open-app;
+    callback exit-latch;
+    callback start-engine;
+    callback dismiss;
+
+    // A control that goes away takes the keyboard with it.
+    changed online => { keys.focus(); }
+    changed starting => { keys.focus(); }
+    changed mode => {
+        if (root.picker-focused && root.mode != 1 && root.mode != 3) {
+            root.picker-focused = false;
+            keys.focus();
+        }
+    }
+
+    /// Scrolls a control that has the focus into view.
+    function reveal(top: length, height: length) {
+        root.picker-focused = false;
+        if (top < body.absolute-position.y) {
+            body.content-y += body.absolute-position.y - top + 4px;
+        } else if (top + height > body.absolute-position.y + body.height) {
+            body.content-y -= top + height - body.absolute-position.y - body.height + 4px;
+        }
+    }
+
+    keys := FocusScope {
+        focus-on-tab-navigation: false;
+        init => { self.focus(); }
+        key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            border-width: 1px;
+            border-color: Theme.line;
+        }
+
+        VerticalLayout {
+            padding: 10px;
+            spacing: 8px;
+
+            body := ScrollView {
+                vertical-stretch: 1;
+                // The scroll bar lies over the content: leave it room where there can be one.
+                content-width: self.visible-width - (root.room < root.full-height || root.message != "" ? 14px : 0px);
+                VerticalLayout {
+                    alignment: start;
+                    spacing: 8px;
+
+                    Card {
+                        HorizontalLayout {
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: start;
+                                padding-top: 5px;
+                                Rectangle {
+                                    width: 8px;
+                                    height: 8px;
+                                    border-radius: 4px;
+                                    background: root.recording ? Theme.recording : root.capturing ? Theme.ok : Theme.faint;
+                                }
+                            }
+                            VerticalLayout {
+                                spacing: 1px;
+                                horizontal-stretch: 1;
+                                Text { text: root.headline; color: Theme.text; font-size: Theme.heading; font-weight: 600; overflow: elide; }
+                                Text { text: root.detail; color: Theme.dim; font-size: Theme.small; overflow: elide; }
+                                Text { text: root.extra; color: Theme.faint; font-size: Theme.small; overflow: elide; }
+                            }
+                        }
+                        if !root.online && !root.connecting: start := Button {
+                            text: root.starting ? "Starting" : "Start engine";
+                            icon: Icons.play;
+                            primary: true;
+                            enabled: !root.starting;
+                            clicked => { root.start-engine(); }
+                            changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                        if root.online: HorizontalLayout {
+                            spacing: 6px;
+                            Button {
+                                text: "Save replay";
+                                icon: Icons.save;
+                                primary: true;
+                                horizontal-stretch: 1;
+                                enabled: root.can-save && !root.busy;
+                                clicked => { root.save-replay(); }
+                                changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                            }
+                            Button {
+                                text: root.recording ? "Stop recording" : "Record";
+                                icon: Icons.record;
+                                icon-colour: Theme.recording;
+                                horizontal-stretch: 1;
+                                enabled: root.capturing && !root.busy;
+                                clicked => { root.toggle-recording(); }
+                                changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                            }
+                        }
+                        if root.online: Button {
+                            text: root.capturing ? "Stop capture" : "Start capture";
+                            icon: Icons.capture;
+                            enabled: !root.busy;
+                            clicked => { root.toggle-capture(); }
+                            changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                    }
+
+                    if root.online: Card {
+                        Toggle {
+                            text: "Instant replay";
+                            checked: root.replay-on;
+                            enabled: root.capturing && !root.busy;
+                            toggled => { root.toggle-replay(); }
+                            changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                        Toggle {
+                            text: "Start with Windows";
+                            checked: root.autostart;
+                            enabled: !root.busy;
+                            toggled => { root.toggle-autostart(); }
+                            changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                    }
+
+                    if root.online: Card {
+                        Text { text: "Capture target"; color: Theme.dim; font-size: Theme.small; }
+                        HorizontalLayout {
+                            spacing: 4px;
+                            for name[index] in ["Fullscreen", "Window", "Foreground", "Display"]: Chip {
+                                text: name;
+                                accessible-label: "Capture target: " + name;
+                                font-size: Theme.small;
+                                horizontal-stretch: 1;
+                                preferred-width: self.min-width;
+                                selected: root.mode == index;
+                                enabled: !root.busy;
+                                clicked => { root.set-mode(index); }
+                                changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                            }
+                        }
+                        if root.mode == 1 || root.mode == 3: Dropdown {
+                            accessible-label: root.mode == 1 ? "Window to capture" : "Display to capture";
+                            model: root.picker-model;
+                            current-index <=> root.picker-index;
+                            enabled: !root.busy;
+                            selected => { root.pick(self.current-index); }
+                            changed focused => {
+                                if (self.focused) {
+                                    root.reveal(self.absolute-position.y, self.height);
+                                    root.picker-focused = true;
+                                }
+                            }
+                        }
+                        Text {
+                            text: root.target-note;
+                            color: root.target-warn ? Theme.warning : Theme.dim;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                            max-height: 48px;
+                            overflow: elide;
+                        }
+                    }
+                }
+            }
+
+            if root.message != "": Text {
+                text: root.busy ? root.message : "Warning: " + root.message;
+                color: root.busy ? Theme.dim : Theme.warning;
+                font-size: Theme.small;
+                wrap: word-wrap;
+                // Three lines at most, so that the buttons below stay where they are.
+                height: root.busy ? 16px : 50px;
+                overflow: elide;
+            }
+            if !root.app-available: Text {
+                text: "Open Latch: latch.exe is not next to this menu.";
+                color: Theme.dim;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+            HorizontalLayout {
+                spacing: 6px;
+                Button {
+                    text: "Open Latch";
+                    icon: Icons.library;
+                    horizontal-stretch: 1;
+                    enabled: root.app-available;
+                    clicked => { root.open-app(); }
+                    changed focused => { if (self.focused) { root.picker-focused = false; } }
+                }
+                Button {
+                    text: root.online ? "Exit Latch" : "Close";
+                    icon: Icons.close;
+                    horizontal-stretch: 1;
+                    clicked => { root.exit-latch(); }
+                    changed focused => { if (self.focused) { root.picker-focused = false; } }
+                }
+            }
+        }
+    }
+}

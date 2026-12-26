@@ -1,0 +1,170 @@
+// The main sidebar: the areas of the app, the space used and the state of the capture.
+import { Button, ListRow, Press } from "../../latch-shared/ui/controls.slint";
+import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+
+/// The part `share` of a circle, clockwise from the top.
+component Arc inherits Path {
+    in property <float> share;
+    // A whole turn would end where it starts and draw nothing.
+    property <angle> turn: 360deg * clamp(root.share, 0, 0.999);
+    viewbox-width: 24;
+    viewbox-height: 24;
+    fill: transparent;
+    stroke-width: 3px;
+    stroke-line-cap: round;
+    MoveTo { x: 12; y: 2; }
+    ArcTo { x: 12 + 10 * sin(root.turn); y: 12 - 10 * cos(root.turn); radius-x: 10; radius-y: 10; sweep: true; large-arc: root.turn > 180deg; }
+}
+
+/// The space used by Latch and what is left of the drive or of the storage limit.
+export component StorageCard inherits Press {
+    in property <bool> small;
+    /// Small, a ring instead of a bar.
+    in property <bool> ring;
+    in property <string> used;
+    in property <string> left;
+    /// Of the bar: Latch and everything else on the drive.
+    in property <float> share;
+    in property <float> other;
+    in property <bool> nearly-full;
+    text: "Storage: " + root.used + ", " + root.left;
+    height: root.small ? 36px : card.preferred-height;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: root.hover ? Theme.faint : Theme.line;
+    background: Theme.surface;
+    if root.small && root.ring: Rectangle {
+        property <float> latch: max(0.04, min(1, root.share));
+        Arc { width: 24px; height: 24px; share: 1; stroke: Theme.raised; }
+        Arc { width: 24px; height: 24px; share: max(parent.latch, root.share + root.other); stroke: Theme.faint.with-alpha(0.6); }
+        Arc { width: 24px; height: 24px; share: parent.latch; stroke: root.nearly-full ? Theme.warning : Theme.accent; }
+    }
+    if root.small && !root.ring: VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            // The fill is never shorter than a dot, so that a small share is seen.
+            track := Rectangle {
+                property <length> room: self.width - 4px;
+                property <length> latch: max(6px, self.room * min(1, root.share));
+                width: 26px;
+                height: 10px;
+                border-radius: 5px;
+                background: Theme.raised;
+                Rectangle { x: 2px; width: max(track.latch, track.room * clamp(root.share + root.other, 0, 1)); height: 6px; border-radius: 3px; background: Theme.faint.with-alpha(0.6); }
+                Rectangle { x: 2px; width: track.latch; height: 6px; border-radius: 3px; background: root.nearly-full ? Theme.warning : Theme.accent; }
+            }
+        }
+    }
+    card := HorizontalLayout {
+        visible: !root.small;
+        padding: 10px;
+        spacing: 8px;
+        VerticalLayout { alignment: start; Icon { path: Icons.storage; tint: Theme.dim; } }
+        VerticalLayout {
+            spacing: 5px;
+            horizontal-stretch: 1;
+            HorizontalLayout {
+                Text { text: "Storage"; color: Theme.text; font-size: Theme.font; horizontal-stretch: 1; }
+                Text { text: root.used; color: Theme.text; font-size: Theme.font; }
+            }
+            Rectangle {
+                height: 5px;
+                border-radius: 2.5px;
+                clip: true;
+                background: Theme.raised;
+                latch := Rectangle { x: 0; width: max(3px, parent.width * min(1, root.share)); background: root.nearly-full ? Theme.warning : Theme.accent; }
+                Rectangle { x: latch.width; width: parent.width * clamp(root.other, 0, 1); background: Theme.faint.with-alpha(0.6); }
+            }
+            Text { text: root.left; color: Theme.dim; font-size: Theme.small; overflow: elide; }
+        }
+    }
+}
+
+component Dot inherits Rectangle {
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+}
+
+/// What is captured, with the buttons that are needed most.
+export component StateCard inherits Rectangle {
+    in property <bool> small;
+    in property <string> state;
+    in property <string> detail;
+    in property <bool> online;
+    in property <bool> starting;
+    in property <bool> capturing;
+    in property <bool> recording;
+    in property <bool> can-save;
+    callback start-engine;
+    callback start-capture;
+    callback save-replay;
+    callback toggle-recording;
+    /// The button with the keyboard focus is replaced by another one.
+    callback lost-focus;
+    /// The button that has it, from 1; 0 for none. One can get it before the other loses it.
+    property <int> holder;
+    function held(button: int, has: bool) {
+        if (has) { root.holder = button; } else if (root.holder == button) { root.holder = 0; }
+    }
+    property <int> buttons: !root.online ? 0 : root.capturing ? 2 : 1;
+    changed buttons => {
+        if (root.holder != 0) { root.lost-focus(); }
+        root.holder = 0;
+    }
+    height: content.preferred-height;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.surface;
+    content := VerticalLayout {
+        padding: root.small ? 3px : 10px;
+        padding-top: root.small ? 10px : 8px;
+        padding-bottom: self.padding;
+        spacing: 8px;
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: root.small ? center : stretch;
+            VerticalLayout {
+                alignment: start;
+                padding-top: root.small ? 0px : 5px;
+                Dot { background: root.recording ? Theme.recording : root.capturing ? Theme.ok : Theme.faint; }
+            }
+            if !root.small: VerticalLayout {
+                spacing: 1px;
+                horizontal-stretch: 1;
+                Text { text: root.state; color: Theme.text; font-size: Theme.font; overflow: elide; }
+                Text { text: root.detail; color: Theme.dim; font-size: Theme.small; overflow: elide; }
+            }
+        }
+        if !root.online: Button { text: root.starting ? "Starting" : "Start"; accessible-label: "Start Latch"; icon: Icons.play; small: root.small; primary: true; enabled: !root.starting; changed has-keyboard => { root.held(1, self.has-keyboard); } clicked => { root.start-engine(); } }
+        if root.online && !root.capturing: Button { text: "Start capture"; icon: Icons.play; small: root.small; changed has-keyboard => { root.held(2, self.has-keyboard); } clicked => { root.start-capture(); } }
+        if root.online && root.capturing: Button { text: "Save replay"; icon: Icons.save; small: root.small; primary: true; enabled: root.can-save; changed has-keyboard => { root.held(3, self.has-keyboard); } clicked => { root.save-replay(); } }
+        if root.online && root.capturing: Button { text: root.recording ? "Stop recording" : "Record"; icon: Icons.record; icon-colour: Theme.recording; small: root.small; changed has-keyboard => { root.held(4, self.has-keyboard); } clicked => { root.toggle-recording(); } }
+    }
+}
+
+/// `small` shows icons only; `fixed` when the window has no room for more.
+export component MainSidebar inherits Rectangle {
+    in property <bool> small;
+    in property <bool> fixed;
+    in property <bool> library;
+    callback toggle-size;
+    /// Whether the row has the keyboard focus.
+    callback open-library(bool);
+    callback open-settings(bool);
+    background: Theme.side;
+    VerticalLayout {
+        padding: 8px;
+        padding-top: 10px;
+        padding-bottom: 10px;
+        spacing: 2px;
+        if !root.fixed: ListRow { text: root.small ? "Expand" : "Collapse"; icon: Icons.collapse; small: root.small; clicked => { root.toggle-size(); } }
+        ListRow { text: "Library"; icon: Icons.library; small: root.small; selected: root.library; clicked => { root.open-library(self.focused); } }
+        ListRow { text: "Settings"; icon: Icons.settings; small: root.small; selected: !root.library; clicked => { root.open-settings(self.focused); } }
+        Rectangle { vertical-stretch: 1; }
+        VerticalLayout { spacing: 8px; @children }
+    }
+}

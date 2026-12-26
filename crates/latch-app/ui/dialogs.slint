@@ -1,0 +1,161 @@
+// Questions and information over the library: details of a file, a new name, exporting several files.
+import { ScrollView } from "std-widgets.slint";
+import { Button, Chips, Note, TextField } from "../../latch-shared/ui/controls.slint";
+import { Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+import { Library } from "library.slint";
+
+component Dialog inherits Rectangle {
+    in property <string> title;
+    /// Of what is in it.
+    in property <length> content;
+    callback dismissed;
+    background: Theme.scrim;
+    TouchArea { clicked => { root.dismissed(); } }
+    Rectangle {
+        width: min(460px, root.width - 32px);
+        height: min(root.content, root.height - 32px);
+        border-radius: Theme.card-radius;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.surface;
+        accessible-role: groupbox;
+        accessible-label: root.title;
+        TouchArea { }
+        @children
+    }
+}
+
+/// At both ends of a dialog, so that Tab goes round in it instead of to what is behind.
+export component Around inherits FocusScope {
+    callback reached;
+    width: 1px;
+    height: 1px;
+    focus-on-click: false;
+    changed has-focus => { if (self.has-focus) { root.reached(); } }
+}
+
+component Title inherits Text {
+    color: Theme.text;
+    font-size: Theme.heading;
+    font-weight: 600;
+}
+
+/// `Library.dialog`: 1 info, 2 rename, 3 export.
+export component LibraryDialogs inherits Rectangle {
+    /// Whether an export has to ask about several audio tracks, and the answer.
+    in property <bool> ask-tracks;
+    in-out property <bool> merge;
+    in-out property <string> limit;
+    callback closed;
+    function close() { root.closed(); Library.dialog = 0; }
+
+    if Library.dialog == 1: Dialog {
+        title: "File info";
+        content: info.preferred-height;
+        dismissed => { root.close(); }
+        // Only text in a field can be copied.
+        path := TextInput { height: 0px; opacity: 0; read-only: true; enabled: false; text: Library.info-path; accessible-role: none; }
+        Around { reached => { last.focus(); } }
+        info := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Title { text: "File info"; }
+            ScrollView {
+                preferred-height: rows.preferred-height;
+                rows := VerticalLayout {
+                    width: parent.visible-width;
+                    // Beside the scroll bar.
+                    padding-right: 12px;
+                    alignment: start;
+                    spacing: 6px;
+                    for row in Library.info-rows: HorizontalLayout {
+                        spacing: 16px;
+                        accessible-role: text;
+                        accessible-label: row.name + ": " + row.value;
+                        Text { text: row.name; width: 92px; color: Theme.dim; font-size: Theme.font; accessible-role: none; }
+                        Text { text: row.value; color: Theme.text; font-size: Theme.font; wrap: word-wrap; min-width: 0px; horizontal-stretch: 1; accessible-role: none; }
+                    }
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                first := Button { text: "Show in folder"; icon: Icons.folder; clicked => { Library.act(-1, "reveal"); } }
+                copy := Button {
+                    property <bool> copied;
+                    text: self.copied ? "Copied" : "Copy path";
+                    clicked => { path.select-all(); path.copy(); self.copied = true; }
+                }
+                last := Button { text: "Close"; primary: true; clicked => { root.close(); } }
+                init => { last.focus(); }
+            }
+        }
+        Around { reached => { first.focus(); } }
+    }
+
+    if Library.dialog == 2: Dialog {
+        title: "Rename";
+        content: rename.preferred-height;
+        dismissed => { root.close(); }
+        Around { reached => { rename-now.focus(); } }
+        rename := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Title { text: "Rename"; }
+            name := TextField {
+                text: Library.rename-old;
+                accessible-label: "New name";
+                edited => { Library.problem = ""; }
+                accepted(text) => { Library.rename(text); }
+                init => { self.focus(); self.select-all(); }
+            }
+            if Library.problem != "": Note { text: Library.problem; warn: true; }
+            if Library.rename-note != "": Note { text: Library.rename-note; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button { text: "Cancel"; clicked => { root.close(); } }
+                rename-now := Button { text: "Rename"; accessible-label: "Rename file"; primary: true; clicked => { Library.rename(name.text); } }
+            }
+        }
+        Around { reached => { name.focus(); } }
+    }
+
+    if Library.dialog == 3: Dialog {
+        title: Library.export-title;
+        content: export.preferred-height;
+        dismissed => { root.close(); }
+        Around { reached => { export-now.focus(); } }
+        export := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            Title { text: Library.export-title; }
+            Note { text: "Each video is saved as an MP4 next to its file. Without a size limit the pictures stay unchanged."; }
+            HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Largest size of each file (MB)"; color: Theme.text; font-size: Theme.font; vertical-alignment: center; }
+                size := TextField {
+                    text <=> root.limit;
+                    placeholder-text: "No limit";
+                    accessible-label: "Largest size of each file (MB)";
+                    accepted(text) => { Library.export-files(text); }
+                    init => { self.focus(); }
+                }
+            }
+            if root.ask-tracks: HorizontalLayout {
+                spacing: 12px;
+                Text { text: "Several audio tracks"; color: Theme.text; font-size: Theme.font; vertical-alignment: center; horizontal-stretch: 1; }
+                Chips { label: "Several audio tracks"; options: ["Merge", "Keep separate"]; selected: root.merge ? 0 : 1; picked(index) => { root.merge = index == 0; } }
+            }
+            if Library.problem != "": Note { text: Library.problem; warn: true; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button { text: "Cancel"; clicked => { root.close(); } }
+                export-now := Button { text: "Export MP4"; primary: true; clicked => { Library.export-files(root.limit); } }
+            }
+        }
+        Around { reached => { size.focus(); } }
+    }
+}

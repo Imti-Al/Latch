@@ -1,0 +1,143 @@
+// Rows and cards of the sidebar, built from the shared controls.
+import { Card, Note, Press, Separator, Switch } from "../../latch-shared/ui/controls.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+
+/// What the capture is doing, with a coloured dot; the buttons for it are placed below.
+export component StateCard inherits Card {
+    in property <string> state;
+    in property <string> detail;
+    in property <color> dot;
+    HorizontalLayout {
+        spacing: 9px;
+        VerticalLayout {
+            alignment: start;
+            padding-top: 7px;
+            Rectangle { width: 8px; height: 8px; border-radius: 4px; background: root.dot; }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 1px;
+            Text { text: root.state; color: Theme.text; font-size: Theme.heading; font-weight: 600; overflow: elide; }
+            Note { text: root.detail; }
+        }
+    }
+    @children
+}
+
+component RowText inherits VerticalLayout {
+    in property <string> name;
+    in property <string> explanation;
+    in property <string> warning;
+    alignment: center;
+    horizontal-stretch: 1;
+    // The control gets the room it wants first.
+    preferred-width: 100px;
+    Text { text: root.name; color: Theme.text; font-size: Theme.font; wrap: word-wrap; }
+    if root.explanation != "": Note { text: root.explanation; }
+    if root.warning != "": Note { text: root.warning; warn: true; }
+}
+
+/// A setting in a card with its control at the right. Unlike in `SettingRow`, the height follows a
+/// text that wraps beside the control.
+export component Row inherits VerticalLayout {
+    in property <string> name;
+    in property <string> explanation;
+    in property <bool> first;
+    spacing: 8px;
+    if !root.first: Separator { }
+    HorizontalLayout {
+        spacing: 20px;
+        RowText { name: root.name; explanation: root.explanation; }
+        VerticalLayout { alignment: center; horizontal-stretch: 0; @children }
+    }
+}
+
+/// A setting whose control needs the whole width.
+export component StackedRow inherits VerticalLayout {
+    in property <string> name;
+    in property <string> explanation;
+    in property <string> warning;
+    in property <bool> first;
+    spacing: 8px;
+    if !root.first: Separator { }
+    VerticalLayout {
+        spacing: 6px;
+        RowText { name: root.name; explanation: root.explanation; warning: root.warning; }
+        @children
+    }
+}
+
+export component SwitchRow inherits Row {
+    in property <bool> checked;
+    in property <bool> enabled;
+    callback toggled(bool);
+    Switch { text: root.name; checked: root.checked; enabled: root.enabled; toggled(value) => { root.toggled(value); } }
+}
+
+/// A shortcut, to be clicked and then replaced by the next keys.
+export component KeyRow inherits Row {
+    in property <string> keys;
+    in property <bool> waiting;
+    in property <bool> enabled;
+    callback clicked;
+    Press {
+        text: root.waiting ? "Press keys..." : root.keys;
+        accessible-label: root.name + ": " + self.text;
+        enabled: root.enabled;
+        height: Theme.chip;
+        min-width: max(110px, label.preferred-width + 20px);
+        border-radius: 5px;
+        border-width: 1px;
+        border-color: root.waiting ? Theme.accent : self.hover ? Theme.faint : Theme.line;
+        background: root.waiting ? Theme.soft : self.down ? Theme.pressed : Theme.raised;
+        opacity: self.enabled ? 1 : Theme.disabled-opacity;
+        clicked => { root.clicked(); }
+        label := Text { text: parent.text; color: Theme.text; font-size: Theme.font; accessible-role: none; }
+    }
+}
+
+/// The live level of an audio source; `level` is 0 to 1, `level-text` empty while none is known.
+export component LevelRow inherits Row {
+    in property <float> level;
+    in property <string> level-text;
+    name: "Level";
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 160px;
+                height: 6px;
+                border-radius: 3px;
+                clip: true;
+                background: Theme.raised;
+                Rectangle {
+                    x: 0;
+                    width: parent.width * clamp(root.level, 0, 1);
+                    background: root.level > 0.98 ? Theme.recording : root.level > 0.9 ? Theme.warning : Theme.ok;
+                }
+            }
+        }
+        Text { width: 72px; text: root.level-text; color: Theme.dim; font-size: Theme.small; horizontal-alignment: right; vertical-alignment: center; }
+    }
+}
+
+/// What applies to a whole card, below its rows.
+export component Foot inherits VerticalLayout {
+    in property <string> text;
+    spacing: 8px;
+    Separator { }
+    Note { text: root.text; }
+}
+
+/// A named group of entries.
+export component Group inherits VerticalLayout {
+    in property <string> name;
+    spacing: 2px;
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-bottom: 4px;
+        Text { text: root.name; color: Theme.faint; font-size: Theme.small; }
+    }
+    @children
+}

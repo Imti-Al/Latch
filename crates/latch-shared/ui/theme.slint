@@ -1,0 +1,61 @@
+// Colours, text sizes and spacing of every Latch window. Each program sets `oled` and `size` from the
+// settings (`appearance`); nothing else in the interface names a colour.
+
+export global Theme {
+    /// Pure black for OLED screens instead of blue-grey.
+    in property <bool> oled;
+    /// 0 compact, 1 normal, 2 roomy.
+    in property <int> size: 1;
+
+    out property <color> background: root.oled ? #000000 : #12161c;
+    /// Navigation beside the content.
+    out property <color> side: root.oled ? #000000 : #0e1217;
+    /// Cards and other areas on the background.
+    out property <color> surface: root.oled ? #0a0c0f : #1a2029;
+    out property <color> field: self.surface;
+    /// Buttons, menus and what the pointer is over.
+    out property <color> raised: root.oled ? #171b21 : #232c38;
+    out property <color> pressed: root.oled ? #0f1216 : #1d2530;
+    out property <color> line: root.oled ? #242a32 : #2a3340;
+    /// Around a control that only its border shows, such as a text field.
+    out property <color> outline: #6a7787;
+    out property <color> text: root.oled ? #dfe4ea : #e7ecf3;
+    out property <color> dim: root.oled ? #9ba6b3 : #a3afbe;
+    out property <color> faint: root.oled ? #818c99 : #8996a6;
+    out property <color> accent: #5aa7ff;
+    /// The main button, with `on-fill` for the text on it.
+    out property <color> fill: #2474d6;
+    out property <color> fill-hover: #1f68c2;
+    out property <color> fill-pressed: #1a5aa9;
+    out property <color> on-fill: #ffffff;
+    /// What is selected.
+    out property <color> soft: root.oled ? #0f2440 : #1b2e46;
+    out property <color> recording: #f0564a;
+    out property <color> ok: #3fb96b;
+    /// Warnings and marked parts of a recording.
+    out property <color> warning: #e0a83a;
+    /// Over the window, behind a question.
+    out property <color> scrim: #000000a0;
+    out property <color> favourite: #ffd257;
+    /// Of a control that cannot be used.
+    out property <float> disabled-opacity: 0.45;
+
+    out property <length> font: root.size == 0 ? 12px : root.size == 2 ? 14px : 13px;
+    out property <length> small: self.font - 1px;
+    /// Headings of cards, of areas, and of the page.
+    out property <length> card-heading: self.font + 1px;
+    out property <length> heading: 15px;
+    out property <length> title: 18px;
+
+    /// Rows of lists and of the navigation.
+    out property <length> row: root.size == 0 ? 27px : root.size == 2 ? 38px : 32px;
+    out property <length> gap: root.size == 0 ? 10px : root.size == 2 ? 18px : 14px;
+    out property <length> pad: root.size == 0 ? 12px : root.size == 2 ? 22px : 16px;
+    /// The smallest width of a preview in the library.
+    out property <length> tile: root.size == 0 ? 185px : root.size == 2 ? 330px : 250px;
+    out property <length> control: 30px;
+    out property <length> chip: 28px;
+
+    out property <length> radius: 6px;
+    out property <length> card-radius: 10px;
+}

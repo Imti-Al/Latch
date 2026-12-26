@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/latch-shared", "crates/latch-engine", "crates/latch-hook", "crates/latch-vk-layer", "crates/latch-ui", "crates/latch-popup", "crates/latch-overlay", "crates/latch-app"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"

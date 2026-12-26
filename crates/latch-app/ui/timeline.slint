@@ -1,0 +1,368 @@
+import { Divider, IconButton, Press, Separator } from "../../latch-shared/ui/controls.slint";
+import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+import { Editor } from "editor.slint";
+
+/// An end of the selected part, for the keyboard and for screen readers; the pointer uses the timeline.
+component Edge inherits Rectangle {
+    in property <string> name;
+    in property <float> value;
+    callback picked(float);
+    width: 4px;
+    background: Theme.warning;
+    accessible-role: slider;
+    accessible-label: root.name;
+    accessible-value: root.value;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: Editor.duration;
+    accessible-value-step: 0.1;
+    accessible-action-set-value(value) => { root.picked(clamp(value.to-float(), 0, Editor.duration)); }
+    accessible-action-increment => { root.picked(min(root.value + 0.1, Editor.duration)); }
+    accessible-action-decrement => { root.picked(max(root.value - 0.1, 0)); }
+    scope := FocusScope {
+        focus-on-click: false;
+        key-pressed(event) => {
+            if (event.text == Key.LeftArrow) { root.picked(max(root.value - 0.1, 0)); return accept; }
+            if (event.text == Key.RightArrow) { root.picked(min(root.value + 0.1, Editor.duration)); return accept; }
+            return reject;
+        }
+    }
+    if scope.has-focus: Rectangle { width: 8px; background: Theme.accent; }
+}
+
+/// The level of a track in the saved file; a click sets it back to 100 %.
+component Level inherits Press {
+    in property <string> name;
+    in property <int> lane;
+    in property <float> percent;
+    in property <bool> changed-level;
+    height: label.preferred-height;
+    width: label.preferred-width;
+    border-radius: 3px;
+    accessible-role: slider;
+    accessible-label: root.name + " level";
+    accessible-value: root.percent;
+    accessible-value-minimum: 0;
+    accessible-value-maximum: 200;
+    accessible-value-step: 5;
+    accessible-action-set-value(value) => { Editor.change-level(root.lane, (value.to-float() - root.percent) / 100); }
+    accessible-action-increment => { Editor.change-level(root.lane, 0.05); }
+    accessible-action-decrement => { Editor.change-level(root.lane, -0.05); }
+    clicked => { Editor.leave-field(); Editor.reset-level(root.lane); }
+    key(event) => {
+        if (event.text == Key.UpArrow) { Editor.change-level(root.lane, 0.05); return accept; }
+        if (event.text == Key.DownArrow) { Editor.change-level(root.lane, -0.05); return accept; }
+        return reject;
+    }
+    label := Text { text: root.text; color: root.changed-level ? Theme.accent : root.hover ? Theme.text : Theme.dim; font-size: Theme.small; }
+}
+
+/// The sound of the recording, or of a piece of it when zoomed in. While editing also the parts, and the
+/// level of every track.
+export component Timeline inherits Rectangle {
+    in property <bool> edit;
+    /// For windows with little height.
+    in property <bool> low;
+    property <int> lanes: root.edit ? max(1, Editor.tracks.length) : 1;
+    property <length> ruler: root.edit ? 20px : 18px;
+    property <length> lane: !root.edit ? (root.low ? 28px : 36px)
+        : root.lanes == 1 ? (root.low ? 57px : 81px)
+        : (root.low ? 38px : 54px) * min(1, 4 / root.lanes);
+    property <bool> zoomed: root.edit && Editor.span < Editor.duration;
+    property <length> heads: !root.edit ? 0px : root.width < 620px ? 100px : 132px;
+    /// The whole recording is saved.
+    property <bool> all: root.edit && (Editor.what == 2 || !Editor.marked);
+    /// 0 undecided, 1 the position, 2 the level, 3 the start, 4 the end of the selected part.
+    property <int> dragging;
+    property <int> drag-lane: -1;
+
+    height: root.ruler + root.lanes * root.lane + (root.zoomed ? 11px : 0px) + 2px;
+    border-radius: 8px;
+    border-width: 1px;
+    border-color: Theme.line;
+    background: Theme.surface;
+
+    changed edit => { if (!root.edit) { Editor.show(0, Editor.duration); } }
+
+    if root.edit: Rectangle {
+        x: 1px;
+        y: 1px;
+        width: root.heads - 1px;
+        height: parent.height - 2px;
+        if Editor.several-tracks: Press {
+            y: 0;
+            height: root.ruler;
+            border-radius: 7px;
+            background: self.hover ? Theme.raised : transparent;
+            text: Editor.combined ? "Separate tracks" : "Combine tracks";
+            hint: Editor.combined ? "Show a waveform for each track" : "Show one waveform for all sound. The levels keep their difference";
+            clicked => { Editor.leave-field(); Editor.combine(!Editor.combined); }
+            HorizontalLayout {
+                padding-left: 6px;
+                spacing: 3px;
+                alignment: start;
+                Icon { width: 13px; path: Editor.combined ? Icons.right : Icons.down; tint: Theme.dim; }
+                Text {
+                    text: root.heads < 110px ? (Editor.combined ? "Separate" : "Combine") : (Editor.combined ? "Separate tracks" : "Combine tracks");
+                    color: Theme.dim;
+                    font-size: 11px;
+                    vertical-alignment: center;
+                    accessible-role: none;
+                }
+            }
+        }
+        for track[index] in Editor.tracks: Rectangle {
+            y: root.ruler + index * root.lane - 1px;
+            height: root.lane;
+            clip: true;
+            Separator { y: 0; }
+            TouchArea {
+                scroll-event(event) => {
+                    if (event.delta-y == 0) { return reject; }
+                    Editor.change-level(index, event.delta-y > 0 ? 0.05 : -0.05);
+                    Editor.say-level(index, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    return accept;
+                }
+                HorizontalLayout {
+                    padding-left: root.heads < 110px ? 6px : 10px;
+                    padding-right: 4px;
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        alignment: center;
+                        Text { text: track.name; color: Theme.text; font-size: Theme.font; overflow: elide; }
+                        HorizontalLayout {
+                            alignment: start;
+                            Level {
+                                name: track.name;
+                                text: track.level;
+                                lane: index;
+                                percent: track.percent;
+                                changed-level: track.changed;
+                                hint: "Level in the saved file. The mouse wheel or the arrow keys change it, a click sets 100 %";
+                            }
+                        }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            text: (track.muted ? "Unmute " : "Mute ") + track.name;
+                            hint: track.muted ? "Unmute in the saved file" : "Mute in the saved file";
+                            icon: track.muted ? Icons.muted : Icons.volume;
+                            active: track.muted;
+                            height: min(30px, root.lane - 2px);
+                            clicked => { Editor.leave-field(); Editor.mute-track(index); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if root.edit: Divider { x: root.heads; }
+
+    area := Rectangle {
+        x: root.edit ? root.heads + 1px : 1px;
+        y: 1px;
+        width: root.width - self.x - 1px;
+        height: root.ruler + root.lanes * root.lane;
+        clip: true;
+        accessible-role: slider;
+        accessible-label: "Position";
+        accessible-enabled: Editor.duration > 0;
+        accessible-value: Editor.position;
+        accessible-value-minimum: 0;
+        accessible-value-maximum: Editor.duration;
+        accessible-value-step: 5;
+        accessible-action-set-value(value) => { Editor.seek-to(value.to-float()); }
+        accessible-action-increment => { Editor.seek-to(Editor.position + 5); }
+        accessible-action-decrement => { Editor.seek-to(Editor.position - 5); }
+
+        property <float> from: Editor.from;
+        property <float> span: Editor.span;
+        property <length> sound: self.height - root.ruler;
+        property <float> position: Editor.position;
+        pure function x-of(seconds: float) -> length { return Editor.span > 0 ? self.width * ((seconds - Editor.from) / Editor.span) : 0px; }
+        function time-at(x: length) -> float { return Editor.from + clamp(x / self.width, 0, 1) * Editor.span; }
+        function redraw() { Editor.draw-wave(Editor.from, Editor.span, self.width, self.sound); }
+        init => { self.redraw(); }
+        changed width => { self.redraw(); }
+        changed sound => { self.redraw(); }
+        changed from => { self.redraw(); }
+        changed span => { self.redraw(); }
+        changed position => {
+            if (!touch.pressed && (Editor.position < Editor.from || Editor.position > Editor.from + Editor.span)) {
+                Editor.show(Editor.position - Editor.span / 20, Editor.span);
+            }
+        }
+
+        // The ruler: the closest marks that leave room for their times.
+        pure function step(least: float) -> float {
+            return least <= 1 ? 1 : least <= 2 ? 2 : least <= 5 ? 5 : least <= 10 ? 10 : least <= 15 ? 15 : least <= 30 ? 30
+                : least <= 60 ? 60 : least <= 120 ? 120 : least <= 300 ? 300 : least <= 600 ? 600 : least <= 1800 ? 1800 : 3600;
+        }
+        property <float> tick: self.step(self.width > 0px ? Editor.span * (70px / self.width) : 3600);
+        property <float> first-tick: ceil(Editor.from / self.tick) * self.tick;
+        for index in Editor.duration > 0 ? clamp(floor((Editor.from + Editor.span - area.first-tick) / area.tick) + 1, 0, 100) : 0: Rectangle {
+            property <float> time: area.first-tick + index * area.tick;
+            x: area.x-of(self.time);
+            y: 0;
+            width: 1px;
+            height: 5px;
+            background: Theme.faint;
+            if self.x < area.width - 28px: Text { x: 4px; y: 1px; text: Editor.clock(parent.time + 0.001); color: Theme.faint; font-size: 11px; accessible-role: none; }
+        }
+
+        Image { y: root.ruler; width: 100%; height: area.sound; source: Editor.wave-rest; image-fit: fill; }
+        for part in root.edit && !root.all ? Editor.parts : []: Rectangle {
+            x: area.x-of(part.from);
+            y: root.ruler;
+            width: max(2px, area.x-of(part.to) - self.x);
+            height: area.sound;
+            clip: true;
+            Image { x: -parent.x; width: area.width; height: 100%; source: Editor.wave; image-fit: fill; }
+        }
+        if !root.edit || root.all: Rectangle {
+            x: 0;
+            y: root.ruler;
+            width: root.all ? area.width : clamp(area.x-of(Editor.position), 0px, area.width);
+            height: area.sound;
+            clip: true;
+            Image { x: 0; width: area.width; height: 100%; source: Editor.wave; image-fit: fill; }
+        }
+        for index in root.lanes: Separator { y: root.ruler + index * root.lane - 1px; }
+
+        for part in root.edit ? Editor.parts : []: Rectangle {
+            x: area.x-of(part.from);
+            y: root.ruler;
+            width: max(2px, area.x-of(part.to) - self.x);
+            height: area.sound;
+            background: Theme.warning.with-alpha(part.selected ? 0.14 : 0.06);
+            property <color> edge: Theme.warning.with-alpha(part.selected ? 1 : 0.55);
+            Rectangle { y: 0; height: 2px; background: parent.edge; }
+            Rectangle { x: -2px; width: 4px; background: parent.edge; }
+            Rectangle { x: parent.width - 2px; width: 4px; background: parent.edge; }
+        }
+        if root.edit && Editor.marked: Edge {
+            name: "Start of the part";
+            x: area.x-of(Editor.mark-from) - 2px;
+            y: root.ruler;
+            height: area.sound;
+            value: Editor.mark-from;
+            picked(seconds) => { Editor.drag-edge(false, seconds, true); }
+        }
+        if root.edit && Editor.marked: Edge {
+            name: "End of the part";
+            x: area.x-of(Editor.mark-to) - 2px;
+            y: root.ruler;
+            height: area.sound;
+            value: Editor.mark-to;
+            picked(seconds) => { Editor.drag-edge(true, seconds, true); }
+        }
+        Rectangle { x: area.x-of(Editor.position) - 1px; width: 2px; background: Theme.text; }
+        Rectangle { x: area.x-of(Editor.position) - 4px; y: 0; width: 8px; height: 3px; background: Theme.text; }
+
+        touch := TouchArea {
+            enabled: Editor.duration > 0;
+            property <int> edge: root.edit && Editor.marked && self.has-hover ? Editor.edge-at(area.time-at(self.mouse-x), 6px / max(area.width, 1px) * Editor.span) : -1;
+            property <int> pointed: root.edit && self.mouse-y >= root.ruler ? min(root.lanes - 1, floor((self.mouse-y - root.ruler) / root.lane)) : -1;
+            mouse-cursor: root.dragging == 2 && self.pressed ? ns-resize : self.edge >= 0 || (self.pressed && root.dragging >= 3) ? ew-resize : pointer;
+            function say-edge() {
+                Editor.say(
+                    Editor.clock(root.dragging == 4 ? Editor.mark-to : Editor.mark-from) + " · part " + Editor.clock(Editor.mark-to - Editor.mark-from),
+                    self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+            }
+            function move() {
+                if (root.dragging == 0) {
+                    if (max(abs(self.mouse-x - self.pressed-x), abs(self.mouse-y - self.pressed-y)) <= 4px) { return; }
+                    if (abs(self.mouse-y - self.pressed-y) > abs(self.mouse-x - self.pressed-x)) {
+                        root.dragging = 2;
+                        Editor.grab-level(root.drag-lane);
+                    } else {
+                        root.dragging = 1;
+                        Editor.select-at(area.time-at(self.pressed-x));
+                    }
+                }
+                if (root.dragging == 1) { Editor.seek-to(area.time-at(self.mouse-x)); }
+                if (root.dragging == 2) {
+                    Editor.drag-level(root.drag-lane, (self.pressed-y - self.mouse-y) / 100px);
+                    Editor.say-level(root.drag-lane, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+                if (root.dragging >= 3) {
+                    Editor.drag-edge(root.dragging == 4, area.time-at(self.mouse-x), false);
+                    self.say-edge();
+                }
+            }
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                    Editor.leave-field();
+                    root.drag-lane = self.pointed;
+                    if (self.edge >= 0) {
+                        root.dragging = Math.mod(self.edge, 2) == 1 ? 4 : 3;
+                        Editor.grab-edge(self.edge);
+                    } else if (self.pointed < 0) {
+                        root.dragging = 1;
+                        Editor.seek-to(area.time-at(self.mouse-x));
+                    } else {
+                        root.dragging = 0;
+                    }
+                } else if (event.kind == PointerEventKind.up && event.button == PointerEventButton.left) {
+                    if (root.dragging == 0) {
+                        Editor.select-at(area.time-at(self.mouse-x));
+                        Editor.seek-to(area.time-at(self.mouse-x));
+                    }
+                    if (root.dragging >= 3) { Editor.drag-edge(root.dragging == 4, area.time-at(self.mouse-x), true); }
+                    root.dragging = 0;
+                }
+            }
+            moved => { self.move(); }
+            double-clicked => {
+                if (self.pointed >= 0) {
+                    Editor.reset-level(self.pointed);
+                    Editor.say-level(self.pointed, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                }
+            }
+            scroll-event(event) => {
+                if (!root.edit || self.pressed) { return accept; }
+                if (event.modifiers.control) {
+                    if (self.pointed >= 0 && event.delta-y != 0) {
+                        Editor.change-level(self.pointed, event.delta-y > 0 ? 0.05 : -0.05);
+                        Editor.say-level(self.pointed, self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                    }
+                } else if (event.modifiers.shift || event.delta-x != 0) {
+                    Editor.show(Editor.from - (event.delta-x != 0 ? event.delta-x : event.delta-y) / area.width * Editor.span, Editor.span);
+                } else if (event.delta-y != 0) {
+                    Editor.zoom(event.delta-y > 0 ? 0.8 : 1.25, area.time-at(self.mouse-x));
+                }
+                return accept;
+            }
+        }
+    }
+
+    // Where the view is in the whole recording.
+    if root.zoomed: Rectangle {
+        x: area.x;
+        y: area.y + area.height;
+        width: area.width;
+        height: 11px;
+        Separator { y: 0; }
+        Rectangle {
+            x: parent.width * (Editor.from / Editor.duration);
+            y: 3px;
+            width: max(8px, parent.width * (Editor.span / Editor.duration));
+            height: 6px;
+            border-radius: 3px;
+            background: move.has-hover ? Theme.dim : Theme.faint;
+        }
+        move := TouchArea {
+            property <float> start;
+            property <float> time: self.mouse-x / self.width * Editor.duration;
+            pointer-event(event) => {
+                if (event.kind == PointerEventKind.down) {
+                    Editor.leave-field();
+                    if (self.time < Editor.from || self.time > Editor.from + Editor.span) { Editor.show(self.time - Editor.span / 2, Editor.span); }
+                    self.start = Editor.from;
+                }
+            }
+            moved => { Editor.show(self.start + (self.mouse-x - self.pressed-x) / self.width * Editor.duration, Editor.span); }
+        }
+    }
+}

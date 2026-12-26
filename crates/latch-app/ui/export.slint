@@ -1,0 +1,246 @@
+import { ScrollView } from "std-widgets.slint";
+import { Button, Chip, IconButton, Press, Separator, TextField } from "../../latch-shared/ui/controls.slint";
+import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+import { Editor } from "editor.slint";
+
+component Label inherits Text {
+    color: Theme.dim;
+    font-size: Theme.font;
+}
+
+/// A setting with its choices, in as many rows as they need.
+component Choices inherits VerticalLayout {
+    in property <string> name;
+    /// Of the setting for screen readers and checks, if the label says more.
+    in property <string> label: self.name;
+    in property <[string]> options;
+    in property <int> selected;
+    callback picked(int);
+    spacing: 6px;
+    Label { text: root.name; }
+    FlexboxLayout {
+        spacing: 6px;
+        for option[index] in root.options: Chip {
+            width: self.preferred-width;
+            text: option;
+            accessible-label: root.label + ": " + option;
+            enabled: !Editor.saving;
+            selected: index == root.selected;
+            clicked => { Editor.leave-field(); root.picked(index); }
+        }
+    }
+}
+
+/// A text field for a value that the program can change too.
+component Typed inherits TextField {
+    in property <string> value;
+    callback leave;
+    init => { self.text = root.value; }
+    changed focused => { Editor.typing = self.focused; }
+    changed value => { if (self.text != root.value) { self.text = root.value; } }
+    accepted => { root.leave(); }
+}
+
+/// The parts, how they are saved, and what comes of it.
+export component ExportPanel inherits VerticalLayout {
+    /// The keyboard goes back to the window.
+    callback release-focus;
+    init => { Editor.panel-shown(); }
+
+    scroll := ScrollView {
+        vertical-stretch: 1;
+        VerticalLayout {
+            width: scroll.visible-width;
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-bottom: 12px;
+            spacing: 12px;
+            alignment: start;
+
+            VerticalLayout {
+                spacing: 6px;
+                HorizontalLayout {
+                    Label { text: "Parts"; horizontal-stretch: 1; }
+                    if Editor.marked: Label { text: Editor.parts-length + " in total"; }
+                }
+                if !Editor.marked: Text { text: "No parts marked, so the whole recording is saved. Press N to mark one."; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; }
+                for part[index] in Editor.parts: Rectangle {
+                    border-width: 1px;
+                    border-color: part.selected ? Theme.warning : Theme.line;
+                    border-radius: Theme.radius;
+                    background: Theme.surface;
+                    VerticalLayout {
+                        HorizontalLayout {
+                            height: Theme.row;
+                            Press {
+                                horizontal-stretch: 1;
+                                border-radius: Theme.radius;
+                                text: "Part " + (index + 1) + ": " + part.times;
+                                hint: "Select this part";
+                                clicked => { root.release-focus(); Editor.select-part(index); }
+                                HorizontalLayout {
+                                    padding-left: 8px;
+                                    padding-right: 8px;
+                                    spacing: 8px;
+                                    Text { text: index + 1; color: Theme.dim; font-weight: 700; font-size: Theme.font; min-width: 12px; vertical-alignment: center; accessible-role: none; }
+                                    Text { text: part.times; color: Theme.text; font-size: Theme.font; vertical-alignment: center; horizontal-stretch: 1; accessible-role: none; overflow: elide; }
+                                    Text { text: part.length; color: Theme.dim; font-size: Theme.small; vertical-alignment: center; accessible-role: none; }
+                                }
+                            }
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton { text: "Remove part " + (index + 1); hint: "Remove part (Del)"; icon: Icons.delete; enabled: !Editor.saving; clicked => { root.release-focus(); Editor.remove-part(index); } }
+                            }
+                        }
+                        if Editor.what == 1: HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-bottom: 6px;
+                            spacing: 6px;
+                            Typed {
+                                accessible-label: "File name of part " + (index + 1);
+                                enabled: !Editor.saving;
+                                value: part.name;
+                                border-color: part.wrong ? Theme.warning : self.focused ? Theme.accent : Theme.outline;
+                                edited(text) => { Editor.type-part-name(index, text); }
+                                leave => { root.release-focus(); }
+                            }
+                            Text { text: "." + part.extension; color: Theme.dim; font-size: Theme.small; vertical-alignment: center; }
+                        }
+                        if Editor.per-part && Editor.what == 1: HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            padding-bottom: 6px;
+                            Text { text: part.settings; color: Theme.dim; font-size: Theme.small; overflow: elide; }
+                        }
+                    }
+                }
+            }
+
+            if Editor.marked: Choices {
+                name: "Save";
+                options: Editor.parts.length > 1 ? ["Stitched", "Clips", "Uncut"] : ["Clip", "Uncut"];
+                selected: Editor.parts.length > 1 ? Editor.what : Editor.what == 2 ? 1 : 0;
+                picked(index) => { Editor.pick-what(Editor.parts.length > 1 || index == 0 ? index : 2); }
+            }
+            if Editor.what == 1: Choices {
+                name: "Settings";
+                options: ["Same for all", "Per part"];
+                selected: Editor.per-part ? 1 : 0;
+                picked(index) => { Editor.pick-per-part(index == 1); }
+            }
+            if Editor.what == 1 && Editor.per-part: VerticalLayout {
+                spacing: 10px;
+                Separator { }
+                HorizontalLayout {
+                    Text { text: Editor.part-title; color: Theme.warning; font-size: Theme.card-heading; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                    Button { text: "Use for all parts"; hint: "Give every part these settings"; enabled: !Editor.saving; clicked => { Editor.leave-field(); Editor.use-for-all(); } }
+                }
+            }
+            Choices {
+                name: "Format";
+                options: ["MP4", "MKV, original"];
+                selected: Editor.mkv ? 1 : 0;
+                picked(index) => { Editor.pick-format(index); }
+            }
+            if Editor.mkv: Text { text: "MKV copies the picture" + (Editor.hdr ? " in HDR" : "") + " and keeps every sound track. Choose MP4 to limit the size."; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; }
+            if !Editor.mkv && Editor.video-format != "": Choices {
+                name: "Video";
+                options: ["H.264", Editor.video-format + ", original"];
+                selected: Editor.keep-format ? 1 : 0;
+                picked(index) => { Editor.pick-keep-format(index == 1); }
+            }
+            if !Editor.mkv && Editor.video-format != "": Text { text: Editor.hdr && Editor.to-sdr ? "Saved in normal colours (SDR), which every player shows correctly." : Editor.hdr ? "Keeps HDR. Some players and sites cannot open it or show wrong colours. A smaller picture or size makes it SDR." : Editor.keep-format ? "Some players and sites cannot open " + Editor.video-format + ". A smaller picture or size makes it H.264." : "The recording is " + Editor.video-format + ". H.264 opens everywhere."; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; }
+            if !Editor.mkv: Choices {
+                name: Editor.what == 1 ? "Largest size per file" : "Largest size";
+                label: "Largest size";
+                options: Editor.limits;
+                selected: Editor.limit;
+                picked(index) => { Editor.pick-limit(index); }
+            }
+            if !Editor.mkv && Editor.limit == Editor.limits.length - 1: HorizontalLayout {
+                spacing: 8px;
+                alignment: start;
+                Typed {
+                    width: 90px;
+                    accessible-label: "Largest size in MB";
+                    enabled: !Editor.saving;
+                    value: Editor.limit-text;
+                    edited(text) => { Editor.type-limit(text); }
+                    leave => { root.release-focus(); }
+                }
+                Label { text: "MB"; vertical-alignment: center; }
+            }
+            if !Editor.mkv: Choices {
+                name: "Picture";
+                options: Editor.pictures;
+                selected: Editor.picture-size;
+                picked(index) => { Editor.pick-picture(index); }
+            }
+            if !Editor.mkv && Editor.several-tracks: Choices {
+                name: "Sound tracks";
+                options: ["Merged", "Separate"];
+                selected: Editor.separate ? 1 : 0;
+                picked(index) => { Editor.pick-separate(index == 1); }
+            }
+            if Editor.what != 1: VerticalLayout {
+                spacing: 6px;
+                Label { text: "File name"; }
+                Typed {
+                    accessible-label: "File name";
+                    enabled: !Editor.saving;
+                    value: Editor.name;
+                    edited(text) => { Editor.type-name(text); }
+                    leave => { root.release-focus(); }
+                }
+            }
+        }
+    }
+
+    Separator { }
+    VerticalLayout {
+        padding: 14px;
+        padding-top: 10px;
+        padding-bottom: 12px;
+        spacing: 8px;
+        if Editor.saving: Text { text: Editor.saving-text; color: Theme.text; font-size: Theme.font; }
+        if Editor.saving: Rectangle {
+            height: 6px;
+            border-radius: 3px;
+            background: Theme.raised;
+            Rectangle { x: 0; width: parent.width * clamp(Editor.progress, 0, 1); border-radius: 3px; background: Theme.fill; }
+        }
+        if Editor.saving: Button { text: "Cancel"; accessible-label: "Cancel export"; clicked => { root.release-focus(); Editor.cancel(); } }
+
+        if !Editor.saving && Editor.saved: HorizontalLayout {
+            spacing: 6px;
+            alignment: start;
+            Icon { width: 16px; path: Icons.tick; tint: Theme.ok; }
+            Text { text: "Saved"; color: Theme.ok; font-size: Theme.font; vertical-alignment: center; }
+        }
+        if !Editor.saving && Editor.saved: VerticalLayout {
+            for name[index] in Editor.saved-names: Text {
+                text: name;
+                color: Theme.text;
+                font-size: Theme.font;
+                font-weight: 600;
+                wrap: char-wrap;
+            }
+            Text { text: Editor.saved-more; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; }
+        }
+        if !Editor.saving && Editor.saved: HorizontalLayout {
+            spacing: 6px;
+            Button { text: "Show in folder"; accessible-label: "Show the exported file"; icon: Icons.folder; horizontal-stretch: 1; clicked => { Editor.reveal-saved(); } }
+            Button { text: "Again"; accessible-label: "Export again"; hint: "Change options or export once more"; clicked => { root.release-focus(); Editor.again(); } }
+        }
+
+        if !Editor.saving && !Editor.saved && Editor.failure != "": Text { text: Editor.failure; color: Theme.warning; font-size: Theme.font; wrap: word-wrap; }
+        if !Editor.saving && !Editor.saved && Editor.problem != "": Text { text: Editor.problem; color: Theme.warning; font-size: Theme.font; wrap: word-wrap; }
+        if !Editor.saving && !Editor.saved && Editor.problem == "": VerticalLayout {
+            Text { text: Editor.expected; color: Theme.text; font-size: Theme.font; font-weight: 600; wrap: word-wrap; }
+            if Editor.expected-more != "": Text { text: Editor.expected-more; color: Editor.expected-warn ? Theme.warning : Theme.dim; font-size: Theme.font; wrap: word-wrap; }
+        }
+        if !Editor.saving && !Editor.saved: Button { text: Editor.export-text; accessible-label: "Export now"; primary: true; enabled: Editor.problem == "" && Editor.duration > 0; clicked => { root.release-focus(); Editor.export(); } }
+    }
+}
