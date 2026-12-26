@@ -8,6 +8,13 @@ whole sessions too.
 
 It's an early version. It works, but expect rough edges.
 
+## Install
+
+Get the installer from [Releases](https://github.com/Imti-Al/Latch/releases) and run it. It isn't signed, so Windows SmartScreen will
+warn you: choose **More info**, then **Run anyway**.
+
+When there's a new version, Latch tells you in the app and can install it for you. You can turn the check off in **Settings > General**.
+
 ## What it does
 
 - **Instant replay:** the last 2 minutes by default, held in memory and only written to disk when you save.
