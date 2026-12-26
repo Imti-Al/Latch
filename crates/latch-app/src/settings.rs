@@ -20,7 +20,7 @@ use slint::{ComponentHandle, Global, Model, ModelRc, SharedString, Timer, TimerM
 
 use crate::{
     App, FoundSetting, GameDefaults, GameRow, GameSettings, NumberSetting, Settings, Theme,
-    app_window, editor, gallery, library, model, plain, refill, send, start_engine,
+    app_window, editor, gallery, library, model, plain, refill, send, start_engine, update_page,
 };
 
 /// `App.page` of the pages named here.
@@ -180,6 +180,7 @@ enum Question {
     /// The page that is open.
     Reset,
     CtrlAltKeys,
+    Update,
 }
 
 /// Of the files in the library, in bytes.
@@ -557,6 +558,7 @@ fn reset_page(config: &mut EngineConfig, page: i32, game: Option<&str>) -> Resul
             config.sidebar_side = default.sidebar_side;
             config.sidebar_monitor = default.sidebar_monitor;
             config.start_engine_with_app = default.start_engine_with_app;
+            config.check_for_updates = default.check_for_updates;
         }
         GAMES_PAGE => {
             let profile = profile_mut(config, game)?;
@@ -676,6 +678,8 @@ const INDEX: &[Entry] = &[
     entry(NOTIFICATIONS_PAGE, "Over the game", "Shown for", "", "seconds duration time how long"),
     entry(GENERAL_PAGE, "Start", "Start with Windows", "Latch waits in the notification area.", "autostart boot tray"),
     entry(GENERAL_PAGE, "Start", "Start the engine when this app opens", "The engine captures and keeps the settings. One that you exit stays off until the app is opened again.", "background"),
+    entry(GENERAL_PAGE, "Updates", "Version", "", "update about release download"),
+    entry(GENERAL_PAGE, "Updates", "Check for updates", "Asks GitHub for the newest version when this app opens. Nothing else is sent.", "version new release download"),
     entry(GENERAL_PAGE, "Sidebar (experimental)", "Sidebar over the game", "Its cost in games is not measured yet, and it may minimise exclusive fullscreen games.", "overlay"),
     entry(GENERAL_PAGE, "Sidebar (experimental)", "Side of the sidebar", "Which edge of the screen it opens at.", "overlay left right edge position"),
     entry(GENERAL_PAGE, "Sidebar (experimental)", "Monitor of the sidebar", "Applies the next time the sidebar opens.", "overlay screen display mouse"),
@@ -816,7 +820,10 @@ pub fn show_status(ui: &App, status: Option<&EngineStatus>) {
         if STATE.with_borrow_mut(|state| state.draft.take()).is_some() {
             ui.set_notice("Latch is not running. What was typed last is not saved.".into());
         }
-        page.set_asking(false);
+        // An update needs no engine.
+        if !STATE.with_borrow(|state| matches!(state.asked, Some(Question::Update))) {
+            page.set_asking(false);
+        }
         return page.set_capturing(0);
     };
     page.set_starting(false);
@@ -1087,6 +1094,7 @@ fn show(ui: &App) {
     page.set_hdr_recording(config.hdr_recording);
     page.set_auto_capture(config.auto_capture);
     page.set_start_engine_with_app(config.start_engine_with_app);
+    page.set_check_for_updates(config.check_for_updates);
     page.set_ignored(config.auto_capture_ignore.join(", ").into());
     page.set_microphone_mode(microphone_mode(&config.audio));
     page.set_audio_system(config.audio.system);
@@ -1421,6 +1429,7 @@ fn set_flag(config: &mut EngineConfig, flag: i32, value: bool) -> Result<(), Str
             return Ok(());
         }
         10 => &mut config.start_engine_with_app,
+        16 => &mut config.check_for_updates,
         11 => &mut config.appearance.hover_preview,
         15 => &mut config.hdr_recording,
         12 => &mut config.appearance.relative_times,
@@ -1565,6 +1574,18 @@ fn ask(page: &Settings, asked: Question, question: &str, detail: &str, yes: &str
     page.set_asking(true);
 }
 
+pub fn ask_update(ui: &App) {
+    let detail = update_page::warning(ui.get_recording(), ui.get_capturing());
+    let page = ui.global::<Settings>();
+    ask(
+        &page,
+        Question::Update,
+        "Install the update now?",
+        detail,
+        "Install",
+    );
+}
+
 /// Whether this is so for the shortcuts that are shown.
 fn shortcuts_are(test: fn(&Hotkeys) -> bool) -> bool {
     STATE.with_borrow(|state| state.config.as_ref().is_some_and(|c| test(&c.hotkeys)))
@@ -1610,13 +1631,17 @@ fn answer(ui: &App, yes: bool) {
     let open = page.get_asking();
     page.set_asking(false);
     let asked = STATE.with_borrow_mut(|state| state.asked.take());
+    // Needs no engine.
+    if let (true, true, Some(Question::Update)) = (open, yes, &asked) {
+        return update_page::install(ui);
+    }
     if !open || !yes || !page.get_editable() {
         return;
     }
     match asked {
         Some(Question::Reset) => reset(ui, true),
         Some(Question::CtrlAltKeys) => use_ctrl_alt_keys(ui, true),
-        None => {}
+        Some(Question::Update) | None => {}
     }
 }
 
@@ -2002,6 +2027,7 @@ mod tests {
                 storage_ring: true,
             },
             start_engine_with_app: false,
+            check_for_updates: false,
             hotkeys: Hotkeys {
                 push_to_talk: "Mouse4".into(),
                 ..Hotkeys::ctrl_alt()
@@ -2070,6 +2096,7 @@ mod tests {
                     "sidebar_side",
                     "sidebar_monitor",
                     "start_engine_with_app",
+                    "check_for_updates",
                 ],
             ),
             (APPEARANCE_PAGE, vec!["appearance"]),

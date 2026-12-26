@@ -153,6 +153,17 @@ export global Settings {
 
     in property <bool> autostart;
     in property <bool> start-engine-with-app;
+    in property <bool> check-for-updates;
+    in property <string> version;
+    /// This copy came from the installer, so an update can replace it.
+    in property <bool> installed;
+    /// 0 nothing known, 1 checking, 2 available, 3 downloading, 4 ready to install, 5 installing
+    in property <int> update-state;
+    in property <string> update-text;
+    /// Does what the button beside the version says.
+    callback update-pressed;
+    /// The page of the newer version.
+    callback open-release;
     in property <bool> notifications;
     in property <bool> overlay-notifications;
     /// Order of the groups in `NotificationGroup`.
@@ -873,6 +884,26 @@ component GeneralPage inherits Page {
         Heading { text: "Start"; }
         SwitchRow { first: true; name: "Start with Windows"; explanation: "Latch waits in the notification area."; checked: Settings.autostart; toggled(value) => { Settings.set-autostart(value); } }
         SwitchRow { flag: 10; name: "Start the engine when this app opens"; explanation: "The engine captures and keeps the settings. One that you exit stays off until the app is opened again."; checked: Settings.start-engine-with-app; }
+    }
+    Card {
+        Heading { text: "Updates"; }
+        Row {
+            first: true;
+            name: "Version";
+            explanation: "Latch " + Settings.version + (Settings.update-text == "" ? "" : "\n" + Settings.update-text);
+            broad: true;
+            HorizontalLayout {
+                spacing: 8px;
+                if Settings.update-state >= 2 && Settings.installed: Button { text: "What's new"; clicked => { Settings.open-release(); } }
+                Button {
+                    text: Settings.update-state == 0 ? "Check now" : Settings.update-state == 1 ? "Checking" : Settings.update-state == 2 ? (Settings.installed ? "Download" : "Open download page") : Settings.update-state == 3 ? "Cancel" : "Install";
+                    primary: Settings.update-state == 2 || Settings.update-state >= 4;
+                    enabled: Settings.update-state != 1 && Settings.update-state != 5;
+                    clicked => { Settings.update-pressed(); }
+                }
+            }
+        }
+        SwitchRow { flag: 16; name: "Check for updates"; explanation: "Asks GitHub for the newest version when this app opens. Nothing else is sent."; checked: Settings.check-for-updates; }
     }
     Card {
         Heading { text: "Sidebar (experimental)"; }

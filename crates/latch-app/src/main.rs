@@ -27,6 +27,8 @@ mod shrink;
 mod speaker;
 mod tonemap;
 mod trim;
+mod update;
+mod update_page;
 mod waveform;
 
 use std::cell::RefCell;
@@ -329,6 +331,7 @@ fn main() -> Result<(), slint::PlatformError> {
     gallery::connect(&ui);
     editor::connect(&ui);
     settings::connect(&ui);
+    update_page::connect(&ui);
     ui.on_start_capture({
         let weak = ui.as_weak();
         move || {
@@ -357,6 +360,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
     });
     gallery::refresh(&ui.as_weak());
+    update_page::check_if_wanted(&ui);
 
     let weak = ui.as_weak();
     std::thread::spawn(move || follow_engine(weak));

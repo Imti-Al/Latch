@@ -101,6 +101,6 @@ foreach ($case in @(@('same window'), @('new window', '--new-window'))) {
 }
 
 & $engine --shutdown | Out-Null
-Stop-Process $windowed, $protected, $browser, $d3d12, $d3d12mixed, $d3d12hdr, $changing -ErrorAction SilentlyContinue
+Stop-Process -InputObject (@($windowed, $protected, $browser, $d3d12, $d3d12mixed, $d3d12hdr) + $changing) -ErrorAction SilentlyContinue
 "engine log:"; Get-Content "$work\engine.log" | Select-String 'capture|hook' | ForEach-Object { "  $_" }
 if ($fail) { "FAILED: $fail"; exit 1 } else { 'ALL PASSED' }

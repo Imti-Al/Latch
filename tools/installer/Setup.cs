@@ -1,8 +1,11 @@
-// Installer and uninstaller for Latch test builds: one source, compiled by tools\installer.ps1 with the C# 5
+// Installer and uninstaller for Latch: one source, compiled by tools\installer.ps1 with the C# 5
 // compiler that is part of Windows. With the resource "payload.zip" it installs or updates, without it it
 // uninstalls. Per user, no administrator rights.
 //
-// Switches (scripts and tests): /S silent, /UNINSTALL, /D=folder, /DESKTOP, /LAUNCH, /DELETESETTINGS, /LOG=file,
+// /UPDATE is how Latch itself starts Setup: it closes Latch, updates it and opens it again, with a small progress
+// window and no questions except when a file is still being saved. With /S it shows nothing and does not close
+// Latch in that case. It does not go back to an older version.
+// Other switches (scripts and tests): /S silent, /UNINSTALL, /D=folder, /DESKTOP, /LAUNCH, /DELETESETTINGS, /LOG=file,
 // /REGROOT=key puts every registry access below HKCU\key, /SHORTCUTS=folder replaces the Start menu and the desktop,
 // /FAILAT=n fails at the n-th step of the swap. LATCH_PIPE and APPDATA are respected as in Latch itself.
 
@@ -57,8 +60,9 @@ static class Program
             try
             {
                 if (setup.Uninstalling) setup.Uninstall(options.DeleteSettings);
+                else if (options.Update) setup.Update();
                 else setup.Install(options.Desktop || setup.HasDesktopShortcut);
-                if (options.Launch && !setup.Uninstalling) setup.Launch();
+                if (options.Launch && !options.Update && !setup.Uninstalling) setup.Launch();
                 return 0;
             }
             catch (Exception error)
@@ -72,7 +76,7 @@ static class Program
 
 class Options
 {
-    public bool Silent, Uninstall, Desktop, Launch, DeleteSettings;
+    public bool Silent, Update, Uninstall, Desktop, Launch, DeleteSettings;
     public string Dir, RegRoot = "", Shortcuts, LogFile = Path.Combine(Path.GetTempPath(), "Latch-Setup.log");
     public int FailAt;
 
@@ -84,6 +88,7 @@ class Options
             string name = (split < 0 ? arg : arg.Substring(0, split)).ToUpperInvariant();
             string value = split < 0 ? "" : arg.Substring(split + 1);
             if (name == "/S") Silent = true;
+            else if (name == "/UPDATE") Update = true;
             else if (name == "/UNINSTALL") Uninstall = true;
             else if (name == "/DESKTOP") Desktop = true;
             else if (name == "/LAUNCH") Launch = true;
@@ -144,6 +149,50 @@ class Manifest
     }
 }
 
+/// The order of versions as semantic versioning defines it: alpha.2, alpha.10, beta.1, then the plain version.
+static class Versions
+{
+    /// Whether going from `installed` to `version` is a step back. Not if one of them cannot be read.
+    public static bool Older(string version, string installed)
+    {
+        Match a = Read(version), b = Read(installed);
+        if (!a.Success || !b.Success || IsTestBuild(b)) return false;
+        if (IsTestBuild(a)) return true;
+        for (int i = 1; i <= 3; i++)
+        {
+            int order = Compare(a.Groups[i].Value, b.Groups[i].Value);
+            if (order != 0) return order < 0;
+        }
+        string[] left = a.Groups[4].Value.Split('.'), right = b.Groups[4].Value.Split('.');
+        if (!a.Groups[4].Success || !b.Groups[4].Success) return a.Groups[4].Success && !b.Groups[4].Success;
+        for (int i = 0; i < left.Length && i < right.Length; i++)
+        {
+            int order = Compare(left[i], right[i]);
+            if (order != 0) return order < 0;
+        }
+        return left.Length < right.Length;
+    }
+
+    static Match Read(string version)
+    {
+        // Setup adds "-modified" to the version of a build with local changes, which says nothing about its age.
+        version = Regex.Replace(version, "-modified$", "");
+        return Regex.Match(version, @"^([0-9]+)\.([0-9]+)\.([0-9]+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$");
+    }
+
+    /// Builds from before the first release were named by date, such as 2026.12.26-64b122c.
+    static bool IsTestBuild(Match version) { return Compare(version.Groups[1].Value, "2000") >= 0; }
+
+    /// Numbers by value and before words, words by character.
+    static int Compare(string a, string b)
+    {
+        bool number = Regex.IsMatch(a, "^[0-9]+$"), other = Regex.IsMatch(b, "^[0-9]+$");
+        if (number != other) return number ? -1 : 1;
+        if (number && a.Length != b.Length) return a.Length - b.Length;
+        return string.CompareOrdinal(a, b);
+    }
+}
+
 static class Native
 {
     public const uint QueryLimited = 0x1000, Terminate = 1, Synchronize = 0x100000;
@@ -163,6 +212,8 @@ static class Native
     [DllImport("kernel32.dll", SetLastError = true)]
     public static extern bool GetNamedPipeServerProcessId(SafePipeHandle pipe, out uint pid);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool WaitNamedPipeW(string name, int milliseconds);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern SafeFileHandle CreateFileW(string path, uint access, uint share, IntPtr security, uint mode, uint flags, IntPtr template);
     [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
     static extern int GetFinalPathNameByHandleW(SafeFileHandle file, StringBuilder path, int size, int flags);
@@ -178,6 +229,13 @@ static class Native
     public static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
     [DllImport("user32.dll")]
     public static extern bool PostMessageW(IntPtr window, int message, IntPtr w, IntPtr l);
+
+    /// Also true while the pipe serves another client.
+    public static bool PipeExists(string name)
+    {
+        const int notFound = 2;
+        return WaitNamedPipeW(name, 1) || Marshal.GetLastWin32Error() != notFound;
+    }
 
     /// The real path: junctions, substituted drives and short names resolved. The path itself if it cannot be opened.
     public static string FinalPath(string path)
@@ -311,18 +369,22 @@ class Running : IDisposable
 
     static bool IsEngine(Item item) { return item.Name == "latch-engine.exe"; }
 
-    bool HasEngine { get { return items.Exists(delegate(Item item) { return IsEngine(item) && item.Alive; }); } }
+    public bool HasEngine { get { return items.Exists(delegate(Item item) { return IsEngine(item) && item.Alive; }); } }
+
+    public static string PipeName
+    {
+        get { return Environment.GetEnvironmentVariable("LATCH_PIPE") ?? @"\\.\pipe\latch-control-v1"; }
+    }
 
     /// Sends one command to the engine of this folder: the owner of the pipe is checked before anything is written.
     /// Null if there is none or it does not answer.
     string Request(string command, int timeout)
     {
         if (!HasEngine) return null;
-        string name = Environment.GetEnvironmentVariable("LATCH_PIPE") ?? @"\\.\pipe\latch-control-v1";
         Stopwatch clock = Stopwatch.StartNew();
         try
         {
-            using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", name.Substring(9), PipeDirection.InOut, PipeOptions.Asynchronous))
+            using (NamedPipeClientStream pipe = new NamedPipeClientStream(".", PipeName.Substring(9), PipeDirection.InOut, PipeOptions.Asynchronous))
             {
                 // Arming a capture can hold the engine for up to 20 s.
                 pipe.Connect(Math.Min(timeout, 30000));
@@ -430,8 +492,10 @@ class Setup
     public readonly bool Uninstalling;
     /// The build in this file (null in the uninstaller) and the one in the folder (null if there is none).
     public readonly Manifest Payload, Installed;
-    /// A question with yes and no. Unattended runs answer yes.
-    public Func<string, bool> Confirm = delegate { return true; };
+    /// A question with yes and no. Unattended runs answer yes, unattended updates no.
+    public Func<string, bool> Confirm;
+    /// Shows why an update failed.
+    public Action<string> Tell = delegate { };
     public Action<int, string> Progress = delegate { };
     /// Old files are still loaded in a running game.
     public bool GameHoldsFiles;
@@ -440,10 +504,12 @@ class Setup
     readonly string startMenu, desktop;
     readonly Stack<Action> undo = new Stack<Action>();
     int step;
+    bool engineRan;
 
     public Setup(Options options)
     {
         this.options = options;
+        Confirm = delegate { return !options.Update; };
         using (Stream payload = OpenPayload())
         {
             Uninstalling = options.Uninstall || payload == null;
@@ -511,18 +577,57 @@ class Setup
         {
             if (!running.Any) return;
             Progress(-1, "Closing Latch...");
+            engineRan = running.HasEngine;
             EngineState state = running.State();
             Log.Write("Latch is running; recording: " + state.Recording + ", capturing: " + state.Capturing);
             string question = state.Recording ? "Latch is recording. The recording will be stopped and saved."
                 : state.Capturing ? "Instant Replay is on. Whatever it holds that you have not saved will be lost." : null;
-            if (question != null && !Confirm(question + "\n\nClose Latch and continue?")) throw new OperationCanceledException();
-            if (!running.CloseWindows(options.Silent ? 60000 : 8000)
+            // Latch asks this itself before it starts an update.
+            if (question != null && !options.Update && !Confirm(question + "\n\nClose Latch and continue?")) throw new OperationCanceledException();
+            if (!running.CloseWindows(options.Silent && !options.Update ? 60000 : 8000)
                 && !Confirm("The Latch window is still open. It may be saving a file, which would be lost.\n\nClose it anyway?"))
                 throw new OperationCanceledException();
             running.Stop();
         }
         // Whatever was started in the meantime.
-        using (Running late = new Running(Dir)) if (late.Any) late.Stop();
+        using (Running late = new Running(Dir))
+        {
+            engineRan |= late.HasEngine;
+            if (late.Any) late.Stop();
+        }
+    }
+
+    /// Installs over a running Latch and opens it again, whatever comes of it.
+    public void Update()
+    {
+        if (Installed != null && Versions.Older(Payload.Version, Installed.Version))
+        {
+            Log.Write("not updated: " + Payload.Version + " is older than " + Installed.Version);
+            Attempt(Launch);
+            return;
+        }
+        try { Install(HasDesktopShortcut); }
+        catch (OperationCanceledException)
+        {
+            Attempt(Launch);
+            throw;
+        }
+        catch (Exception error)
+        {
+            Attempt(StartEngine);
+            Tell("Latch was not updated. " + error.Message + "\n\nThe version you had is opened again. Details: " + Log.File);
+            Attempt(Launch);
+            throw;
+        }
+        Attempt(StartEngine);
+        Attempt(Launch);
+        if (GameHoldsFiles) Tell("Latch was updated, but a running game still uses the previous version. Restart the game before you record it.");
+    }
+
+    static void Attempt(Action start)
+    {
+        try { start(); }
+        catch (Exception error) { Log.Write("could not start Latch: " + error.Message); }
     }
 
     public void Install(bool desktopShortcut)
@@ -655,11 +760,24 @@ class Setup
         else if (HasDesktopShortcut) File.Delete(DesktopLink);
     }
 
-    public void Launch()
+    /// A second start of the app only brings the first to the front.
+    public void Launch() { Start("latch.exe", ""); }
+
+    /// Starts the engine again if an update closed it. Before the app and complete when this returns: the app may
+    /// start an engine too, but not when it finds one.
+    void StartEngine()
+    {
+        if (!engineRan || Native.PipeExists(Running.PipeName)) return;
+        Start("latch-engine.exe", "--background");
+        for (int i = 0; i < 100 && !Native.PipeExists(Running.PipeName); i++) Thread.Sleep(100);
+    }
+
+    void Start(string program, string arguments)
     {
         // Not in the install folder: programs that Latch opens would inherit it and keep it in use.
-        ProcessStartInfo start = new ProcessStartInfo(Path.Combine(Dir, "latch.exe"));
+        ProcessStartInfo start = new ProcessStartInfo(Path.Combine(Dir, program), arguments);
         start.UseShellExecute = false;
+        start.CreateNoWindow = true;
         start.WorkingDirectory = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         Process.Start(start).Dispose();
     }
@@ -828,12 +946,14 @@ class SetupForm : Form
     readonly CheckBox first = new CheckBox(), second = new CheckBox();
     readonly ProgressBar bar = new ProgressBar();
     readonly Button go = new Button(), cancel = new Button();
+    readonly bool updating;
     bool working;
     public bool Succeeded;
 
     public SetupForm(Setup setup, Options options)
     {
         this.setup = setup;
+        updating = options.Update && !setup.Uninstalling;
         SuspendLayout();
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
@@ -877,6 +997,15 @@ class SetupForm : Form
         FormClosing += delegate(object sender, FormClosingEventArgs e) { e.Cancel = working; };
 
         if (setup.Uninstalling) ShowUninstall();
+        else if (updating)
+        {
+            heading.Text = "Updating Latch";
+            text.Visible = first.Visible = second.Visible = footer.Visible = false;
+            status.Top = 78;
+            bar.Top = 102;
+            ClientSize = new Size(480, 140);
+            Shown += delegate { Start(); };
+        }
         else ShowInstall(options);
         ResumeLayout(false);
         PerformAutoScale();
@@ -903,7 +1032,7 @@ class SetupForm : Form
         {
             heading.Text = "Install Latch";
             go.Text = "Install";
-            about = "Latch records your games and keeps the last moments ready to save.\n\nTest build " + build
+            about = "Latch records your games and keeps the last moments ready to save.\n\nVersion " + build
                 + ". It is installed for you only and needs no administrator rights:\n" + setup.Dir;
         }
         else
@@ -956,12 +1085,17 @@ class SetupForm : Form
                 return MessageBox.Show(this, question, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes;
             });
         };
+        setup.Tell = delegate(string what)
+        {
+            Invoke((Action)delegate { MessageBox.Show(this, what, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); });
+        };
         Thread worker = new Thread((ThreadStart)delegate
         {
             Exception failure = null;
             try
             {
                 if (setup.Uninstalling) setup.Uninstall(choice);
+                else if (updating) setup.Update();
                 else setup.Install(choice);
             }
             catch (Exception error)
@@ -985,6 +1119,12 @@ class SetupForm : Form
     void Finish(Exception failure, bool startAfter)
     {
         working = false;
+        if (updating)
+        {
+            Succeeded = failure == null;
+            Close();
+            return;
+        }
         status.Visible = bar.Visible = false;
         go.Enabled = cancel.Enabled = true;
         if (failure != null)

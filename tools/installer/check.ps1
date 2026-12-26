@@ -1,4 +1,5 @@
-# Isolated check of the installer: install, update while Latch records, failed update, uninstall. Everything goes to
+# Isolated check of the installer: install, update while Latch records, failed update, update from within Latch,
+# uninstall. The app opens for a moment. Everything goes to
 # artifacts\installer-test, a private pipe and APPDATA, and HKCU\Software\LatchInstallerTest, which is removed again.
 #   powershell -NoProfile -File tools\installer\check.ps1 -Setup artifacts\installer\Latch-Setup-<version>.exe
 param([Parameter(Mandatory)][string]$Setup)
@@ -40,6 +41,36 @@ function start-engine($exe, $pipe) {
     $env:LATCH_PIPE = $mine
     $engine
 }
+# The programs of the install folder that run, by name.
+function inside([string]$name) { @(Get-Process $name -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$dir\*" }) }
+function wait-for([scriptblock]$condition, [int]$seconds = 15) {
+    for ($i = 0; $i -lt $seconds * 5 -and -not (& $condition); $i++) { Start-Sleep -Milliseconds 200 }
+    [bool](& $condition)
+}
+function app-window { @(inside 'latch' | Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })[0] }
+# Moves the window of the app off the screen as soon as it shows; false if there is none.
+function hide-app {
+    if (-not (wait-for { app-window })) { return $false }
+    [IT.W]::SetWindowPos((app-window).MainWindowHandle, [IntPtr]::Zero, -20000, -20000, 0, 0, 0x15) | Out-Null
+    $true
+}
+function start-app {
+    Start-Process "$dir\latch.exe" -WorkingDirectory $work
+    hide-app | Out-Null
+}
+function engine-answers { [bool](& "$dir\latch-engine.exe" --status 2>$null | Out-String | Select-String '"ok":\s*true') }
+function close-latch {
+    foreach ($app in inside 'latch') { $app.CloseMainWindow() | Out-Null; $app.WaitForExit(10000) | Out-Null }
+    if (inside 'latch-engine') { & "$dir\latch-engine.exe" --shutdown 2>$null | Out-Null }
+    if (-not (wait-for { -not (inside 'latch*') })) { throw 'Latch did not close' }
+}
+function write-config([bool]$startEngine) {
+    @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; overlay_notifications = $false
+       start_engine_with_app = $startEngine; check_for_updates = $false
+       audio = @{ system = $false; microphone = $false }
+       hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15' } } |
+        ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$data\config.json"
+}
 function start-target {
     $game = Start-Process "$root\target\release\dx11_target.exe" -ArgumentList 180 -WindowStyle Hidden -PassThru
     $script:started += $game
@@ -58,17 +89,15 @@ Add-Type -Namespace IT -Name W -MemberDefinition @"
 [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
 "@
 try {
-    New-Item -ItemType Directory -Force "$work\out", $data, "$work\elsewhere", "$work\first", "$work\second" | Out-Null
+    New-Item -ItemType Directory -Force "$work\out", $data, "$work\elsewhere", "$work\first", "$work\second", "$work\third" | Out-Null
     $env:APPDATA = "$work\appdata"; $env:LATCH_PIPE = $mine; $env:LATCH_TEST_NO_VK_REGISTER = '1'
-    @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; overlay_notifications = $false
-       audio = @{ system = $false; microphone = $false }
-       hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15' } } |
-        ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$data\config.json"
+    write-config $true
 
     # An older build with a file that the real one no longer has and with other contents, and the real one.
     $new = "$work\second\stage"; New-Item -ItemType Directory $new | Out-Null
     Add-Type -AssemblyName System.IO.Compression.FileSystem, System.IO.Compression
-    $stream = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Setup)).GetManifestResourceStream('payload.zip')
+    $assembly = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($Setup))
+    $stream = $assembly.GetManifestResourceStream('payload.zip')
     [IO.Compression.ZipFileExtensions]::ExtractToDirectory((New-Object IO.Compression.ZipArchive $stream), $new)
     $version = (Get-Content "$new\installed.txt" -TotalCount 1) -replace '^.*version='
     New-Item -ItemType Directory "$work\programs-old" | Out-Null
@@ -79,6 +108,22 @@ try {
     'old' | Set-Content "$work\programs-old\dropped.dll"
     & "$root\tools\installer.ps1" -Version '2020.1.1-old' -From "$work\programs-old" -OutDir "$work\first" -Guide "$PSCommandPath" | Out-Null
     $old = "$work\first\stage"; $oldSetup = "$work\first\Latch-Setup-2020.1.1-old.exe"
+    & "$root\tools\installer.ps1" -Version '0.0.1-alpha.1' -From "$work\programs-old" -OutDir "$work\third" -Guide "$PSCommandPath" | Out-Null
+
+    'ORDER OF VERSIONS'
+    $older = $assembly.GetType('Versions').GetMethod('Older')
+    $order = '2026.12.26-64b122c', '0.1.0-alpha', '0.1.0-alpha.2', '0.1.0-alpha.10', '0.1.0-alpha.beta', '0.1.0-beta.1', '0.1.0', '0.1.1', '0.2.0', '0.10.0', '1.0.0'
+    $wrong = for ($i = 0; $i -lt $order.Count; $i++) {
+        for ($j = 0; $j -lt $order.Count; $j++) {
+            if ($older.Invoke($null, @($order[$i], $order[$j])) -ne ($i -lt $j)) { "$($order[$i]) and $($order[$j])" }
+        }
+    }
+    check 'pre-releases, releases and old test builds' (-not $wrong) ($wrong -join '; ')
+    $wrong = foreach ($pair in @('0.1.0-alpha.1', '2026.12.26-64b122c-modified'), @('2026.12.25-0abcdef', '2026.12.26-64b122c'),
+        @('0.1.0-alpha.1', '0.1.0-alpha.1-modified'), @('0.1.0-alpha.2', '0.1.0-alpha.1-modified'), @('0.1.0', 'unknown'), @('unknown', '0.1.0')) {
+        if ($older.Invoke($null, $pair)) { $pair -join ' over ' }
+    }
+    check 'test builds, modified and unknown versions can be replaced' (-not $wrong) ($wrong -join '; ')
 
     'FRESH INSTALL'
     check 'installs' ((setup-run $oldSetup '/DESKTOP') -eq 0)
@@ -95,6 +140,67 @@ try {
         if ($hit) { check "failure at step $at leaves the old version complete" ($code -eq 1 -and $kept -and -not (differences $old)) (differences $old) }
         else { "note  there is no step $at"; setup-run $oldSetup | Out-Null }
     }
+
+    'UPDATE FROM WITHIN LATCH'
+    write-config $false
+    $inside = start-engine "$dir\latch-engine.exe" $mine
+    start-app
+    $app = app-window
+    $code = setup-run $Setup '/UPDATE', '/FAILAT=9'
+    check 'a failed update leaves the old version complete' ($code -eq 1 -and $app.HasExited -and $inside.HasExited -and -not (differences $old)) (differences $old)
+    check 'and opens it again, engine and app' ((hide-app) -and (engine-answers) -and (inside 'latch').Count -eq 1)
+    $before = @(inside 'latch-engine').Id
+    $code = setup-run $Setup '/UPDATE'
+    check 'updates from a build named by date' ($code -eq 0 -and (Get-ItemProperty $entry).DisplayVersion -eq $version -and -not (differences $new)) (differences $new)
+    check 'opens the app and the engine that ran' ((hide-app) -and (engine-answers) -and @(inside 'latch-engine').Id -ne $before)
+    $running = @(inside 'latch*').Id
+    $code = setup-run "$work\third\Latch-Setup-0.0.1-alpha.1.exe" '/UPDATE'
+    Start-Sleep 2
+    check 'does not go back to an older version' ($code -eq 0 -and -not (differences $new) -and (Get-Content $log -Raw) -match 'not updated: 0\.0\.1-alpha\.1 is older') (differences $new)
+    check 'and leaves the running one alone' (-not (Compare-Object $running @(inside 'latch*').Id))
+    close-latch
+    $code = setup-run "$work\third\Latch-Setup-0.0.1-alpha.1.exe" '/UPDATE'
+    check 'a refused update opens the app' ($code -eq 0 -and (hide-app) -and -not (differences $new))
+    $code = setup-run $Setup '/UPDATE'
+    Start-Sleep 3
+    check 'an engine that did not run stays off' ($code -eq 0 -and (hide-app) -and -not (inside 'latch-engine'))
+    close-latch
+    write-config $true
+    $inside = start-engine "$dir\latch-engine.exe" $mine
+    start-app
+    $code = setup-run $Setup '/UPDATE'
+    $shown = hide-app
+    Start-Sleep 3
+    $engineLog = [IO.File]::Open("$data\engine.log", 'Open', 'Read', 'ReadWrite'); $reader = New-Object IO.StreamReader $engineLog
+    $text = $reader.ReadToEnd(); $reader.Dispose()
+    check 'one engine if the app may start it too' ($code -eq 0 -and $shown -and (inside 'latch-engine').Count -eq 1 -and (engine-answers) -and $text -match 'recordings go to') $text
+    close-latch
+
+    'UPDATE WHILE THE APP SAVES A FILE'
+    # In place of the app, one that does not close.
+    Remove-Item "$dir\latch.exe"
+    Add-Type -OutputType WindowsApplication -OutputAssembly "$dir\latch.exe" -ReferencedAssemblies System.Windows.Forms, System.Drawing -TypeDefinition @"
+using System.Drawing; using System.Threading; using System.Windows.Forms;
+class Busy : Form {
+    static void Main() {
+        bool first;
+        using (new Mutex(true, "LatchInstallerTestBusy", out first)) if (first) Application.Run(new Busy());
+    }
+    Busy() {
+        StartPosition = FormStartPosition.Manual; Location = new Point(-20000, -20000); ShowInTaskbar = false;
+        FormClosing += delegate(object sender, FormClosingEventArgs e) { e.Cancel = true; };
+    }
+}
+"@
+    $inside = start-engine "$dir\latch-engine.exe" $mine
+    $busy = Start-Process "$dir\latch.exe" -PassThru; $script:started += $busy
+    Start-Sleep 2
+    $state = differences $new
+    $code = setup-run $Setup '/UPDATE'
+    check 'cancels, with the app, the engine and the files as they were' ($code -eq 1 -and -not $busy.HasExited -and -not $inside.HasExited -and (differences $new) -eq $state -and (Get-Content $log -Raw) -match 'OperationCanceled')
+    Stop-Process -Id $busy.Id -Force; $busy.WaitForExit()
+    close-latch
+    check 'an older version can be installed by hand' ((setup-run $oldSetup) -eq 0 -and -not (differences $old)) (differences $old)
 
     'UPDATE WHILE RECORDING, HOOK LOADED IN A GAME, ANOTHER ENGINE RUNNING'
     Copy-Item "$new\*" "$work\elsewhere" -Recurse
@@ -170,6 +276,8 @@ try {
         $env:LATCH_PIPE = $other; & "$work\elsewhere\latch-engine.exe" --shutdown 2>$null | Out-Null; $outside.WaitForExit(5000) | Out-Null
     }
     foreach ($process in $started) { if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue } }
+    # Also what Setup started.
+    Get-Process 'latch*' -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$work\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
     Remove-Item $reg -Recurse -Force -ErrorAction SilentlyContinue
     foreach ($name in $saved.Keys) { [Environment]::SetEnvironmentVariable($name, $saved[$name]) }
 }

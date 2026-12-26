@@ -1,6 +1,7 @@
 # Builds artifacts\installer\Latch-Setup-<version>.exe: one file that installs Latch for the current user or
 # updates an existing installation, with its own uninstaller (tools\installer\Setup.cs). dist\Latch is not touched.
 #   powershell -NoProfile -File tools\installer.ps1
+# The version is the one in Cargo.toml, with "-modified" if the tree has uncommitted changes, or -Version.
 # -From uses the program files in a folder instead of building; -SkipBuild uses target\release as it is.
 # tools\installer\Latch-tester-guide.html is included, with a Start menu shortcut, if it exists.
 param([string]$Version, [string]$From, [switch]$SkipBuild, [string]$OutDir, [string]$Guide)
@@ -11,7 +12,8 @@ $source = "$PSScriptRoot\installer"
 if (-not $OutDir) { $OutDir = "$root\artifacts\installer" }
 if (-not $Guide) { $Guide = "$source\Latch-tester-guide.html" }
 if (-not $Version) {
-    $Version = "$(Get-Date -Format 'yyyy.MM.dd')-$(git rev-parse --short HEAD)"
+    $Version = [regex]::Match([IO.File]::ReadAllText("$root\Cargo.toml"), '(?ms)^\[workspace\.package\][^\[]*?^version\s*=\s*"([^"]+)"').Groups[1].Value
+    if (-not $Version) { throw 'Cargo.toml has no version in [workspace.package].' }
     if (git status --porcelain --untracked-files=no) { $Version += '-modified' }
 }
 

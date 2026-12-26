@@ -237,6 +237,8 @@ pub struct EngineConfig {
     pub appearance: Appearance,
     /// The app starts the engine when it opens and none runs. Used by the app only.
     pub start_engine_with_app: bool,
+    /// The app looks for a newer release on GitHub when it opens. Used by the app only.
+    pub check_for_updates: bool,
     pub hotkeys: Hotkeys,
     /// Per-program overrides, applied when that program is armed (`for_game`).
     pub game_profiles: Vec<GameProfile>,
@@ -268,6 +270,7 @@ impl Default for EngineConfig {
             export_audio: ExportAudio::default(),
             appearance: Appearance::default(),
             start_engine_with_app: true,
+            check_for_updates: true,
             hotkeys: Hotkeys::default(),
             game_profiles: Vec::new(),
         }
@@ -289,6 +292,7 @@ pub fn data_directory() -> std::path::PathBuf {
 pub struct StoredConfig {
     pub appearance: Appearance,
     pub start_engine_with_app: bool,
+    pub check_for_updates: bool,
     pub sidebar_side: SidebarSide,
 }
 
@@ -298,6 +302,7 @@ impl Default for StoredConfig {
         Self {
             appearance: config.appearance,
             start_engine_with_app: config.start_engine_with_app,
+            check_for_updates: config.check_for_updates,
             sidebar_side: config.sidebar_side,
         }
     }

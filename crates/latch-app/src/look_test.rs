@@ -680,6 +680,25 @@ fn states(look: &Look, out: &Path) {
     crate::STATUS.set(None);
     settings::pretend(ui, EngineConfig::default());
 
+    let page = ui.global::<Settings>();
+    ui.invoke_navigate(4);
+    page.set_installed(true);
+    page.set_version("0.1.0-alpha.1".into());
+    for (state, text) in [
+        (0, "This is the newest version."),
+        (2, "Version 0.1.0-alpha.2 is available."),
+        (3, "Downloading 42 %"),
+        (4, "Version 0.1.0-alpha.2 is ready to install."),
+    ] {
+        page.set_update_state(state);
+        page.set_update_text(text.into());
+        look.save(&format!("state-update-{state}"));
+    }
+    settings::ask_update(ui);
+    look.save("state-update-question");
+    page.invoke_answer(false);
+    page.set_update_state(0);
+
     ui.invoke_navigate(0);
     view.invoke_select_folder(0);
     look.settle();

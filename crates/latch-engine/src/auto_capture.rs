@@ -157,7 +157,10 @@ mod tests {
 
     #[test]
     fn rules_follow_the_target_the_exclusions_and_the_ignore_list() {
-        let mut config = EngineConfig::default();
+        let mut config = EngineConfig {
+            auto_capture: false,
+            ..Default::default()
+        };
         assert!(rule(&config).is_none());
         config.auto_capture = true;
         config.auto_capture_ignore = vec!["Photoshop.exe".into()];
@@ -181,6 +184,7 @@ mod tests {
             ..Default::default()
         };
         let mut config = EngineConfig {
+            auto_capture: false,
             game_profiles: vec![profile("Valheim.exe", None), profile("other", Some(false))],
             ..Default::default()
         };

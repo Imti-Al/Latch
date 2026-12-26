@@ -338,7 +338,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   `overlay_sidebar`, `sidebar_side` (`left`, `right`), `sidebar_monitor{mode,name}`,
   `vulkan_layer`, `auto_capture`, `auto_capture_ignore`, `storage_limit_gb`, `bitrate_mbps`, `video_codec`, `capture_target`, `game_profiles[]` (s2; at most 100, one per program),
   `replay{mode,duration_seconds,memory_bytes}`, `audio{system,microphone,system_device,microphone_device,microphone_mode,tracks}`,
-  `export_audio` (`ask`, `merge`, `separate`; used by the app only),
+  `export_audio` (`ask`, `merge`, `separate`; used by the app only), `start_engine_with_app` and `check_for_updates` (used by the app only),
   `hotkeys{save_replay,toggle_recording,toggle_replay,toggle_sidebar,screenshot,push_to_talk}`. Unknown/missing keys use defaults.
 - The app's own state: `%APPDATA%\Latch\app.json`; a favourite is marked in the file itself; a project is `<recording>.mkv.latch` beside its recording (all s8).
 - Engine log (only with `--background`): `%APPDATA%\Latch\engine.log`.
@@ -346,6 +346,9 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   (shortcut: swap for the registry API if startup handling grows). State is cached in the engine; toggle via IPC
   `SetAutostart` or CLI `--autostart on|off` (the CLI writes the registry directly, so the engine cache can be stale
   until restart).
+
+- **Version and releases:** one version for all programs, `[workspace.package]` in `Cargo.toml` (semantic versioning, `0.1.0-alpha.1`). `tools\release.ps1` builds the installer from a clean tree into
+  `artifacts\release` with a template for the notes. The tag is `v<version>` and the file `Latch-Setup-<version>.exe`: the app looks for exactly these names.
 
 ## 7. IPC
 - Named pipe `\\.\pipe\latch-control-v1`, byte mode, **one server instance**, one JSON request line and one JSON
@@ -571,8 +574,12 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
     - Search over all settings (Ctrl+F): every word has to occur; a result opens its page, scrolls to the row and marks it, and Tab goes to its control. The list is `INDEX` in `settings.rs`; a unit test
       compares it with the rows in `settings.slint`.
     - "Reset to defaults" at the end of a page (not on the list of games) sets only that page back, on a game's page its own settings, after a question; it is off while nothing differs. `reset_page` is the list of what belongs
-      to a page: a new setting has to be added there (a unit test notices). "ShadowPlay preset" on Shortcuts sets ShadowPlay's keys except push to talk (its key cannot be stored). On Shortcuts both ask only if the user's own keys would be lost.
+      to a page: a new setting has to be added there (a unit test notices). "Ctrl+Alt preset" on Shortcuts sets keys that work beside the NVIDIA overlay, except push to talk. On Shortcuts both ask only if the user's own keys would be lost.
     - Script-tested (`tools\app-check.ps1`); the folder dialog, Show in folder, Open folder and Open in default app are not covered by the script (they open other windows).
+  - *Updates (2026-12-26, `update.rs`, `update_page.rs`; General page):* when the app opens (`check_for_updates`, on by default) or on "Check now" it reads the list of releases on GitHub over WinHTTP and offers
+    the highest version by semantic versioning; pre-releases only to a pre-release. Nothing is downloaded before a click. The installer goes to `%LOCALAPPDATA%\Latch\updates`, is checked against the size and SHA-256 that
+    GitHub reports, and stays open without write sharing until it has started. It runs with `/UPDATE /D=<own folder>`: closes the app and the engine (a recording is saved), swaps the files, rolls back if anything fails, and starts both again.
+    A file that is being exported blocks it. Copies without the `installed.txt` of the installer only get a link to the download page. Releases have no signature of their own. Tests: `LATCH_UPDATE_URL` names another list, on 127.0.0.1 only.
 - **In-game sidebar (2026-12-22, in the shared look since 2026-12-25, off by default):** `overlay_sidebar: true` registers `hotkeys.toggle_sidebar`
   (Alt+Z). The engine spawns `latch-overlay.exe` (Slint, software renderer) on the monitor `sidebar_monitor` names:
   `primary` (default), `focused` (the foreground window's), `mouse` or a `display` by its Windows name (`focused` while it is not connected; app and sidebar > General, from the next opening). It is docked at the edge `sidebar_side` names (`left` by default, `right`; app and sidebar > General; an open sidebar moves at once when
