@@ -60,6 +60,10 @@ export component Press inherits Rectangle {
     in property <int> summon;
     changed summon => { scope.focus(); }
     callback clicked;
+    /// Its content can be dragged out of the window: the pointer moved away with the button down.
+    in property <bool> draggable;
+    callback dragged;
+    property <bool> dragging;
     /// A right click, and where.
     callback context(length, length);
     /// Another key while it has the focus.
@@ -89,9 +93,17 @@ export component Press inherits Rectangle {
         touch := TouchArea {
             enabled: root.enabled;
             mouse-cursor: pointer;
-            clicked => { root.clicked(); }
+            // A drag that could not begin is no click either.
+            clicked => { if (!root.dragging) { root.clicked(); } }
+            moved => {
+                if (self.pressed && root.draggable && !root.dragging && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px)) {
+                    root.dragging = true;
+                    root.dragged();
+                }
+            }
             pointer-event(event) => {
                 if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                    root.dragging = false;
                     root.ctrl = event.modifiers.control;
                     root.shift = event.modifiers.shift;
                 }

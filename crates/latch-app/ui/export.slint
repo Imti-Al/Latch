@@ -42,6 +42,42 @@ component Typed inherits TextField {
     accepted => { root.leave(); }
 }
 
+/// The new files, to be dragged into other programs. A click shows them in their folder.
+component SavedCard inherits Press {
+    text: "Exported: " + Editor.saved-names[0];
+    hint: "Drag into a chat, or click to show it in its folder";
+    height: card.preferred-height;
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: self.hover ? Theme.accent : Theme.line;
+    background: self.down ? Theme.pressed : Theme.raised;
+    draggable: true;
+    dragged => { Editor.drag-saved(); }
+    clicked => { Editor.reveal-saved(); }
+    card := HorizontalLayout {
+        padding: 8px;
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 84px;
+                height: 48px;
+                border-radius: 4px;
+                clip: true;
+                background: #000000;
+                Image { width: 100%; height: 100%; source: Editor.picture; image-fit: contain; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            spacing: 2px;
+            for name in Editor.saved-names: Text { text: name; color: Theme.text; font-size: Theme.font; font-weight: 600; overflow: elide; min-width: 0px; accessible-role: none; }
+            Text { text: Editor.saved-more; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
+        }
+    }
+}
+
 /// The parts, how they are saved, and what comes of it.
 export component ExportPanel inherits VerticalLayout {
     /// The keyboard goes back to the window.
@@ -219,17 +255,13 @@ export component ExportPanel inherits VerticalLayout {
             Icon { width: 16px; path: Icons.tick; tint: Theme.ok; }
             Text { text: "Saved"; color: Theme.ok; font-size: Theme.font; vertical-alignment: center; }
         }
-        if !Editor.saving && Editor.saved: VerticalLayout {
-            for name[index] in Editor.saved-names: Text {
-                text: name;
-                color: Theme.text;
-                font-size: Theme.font;
-                font-weight: 600;
-                wrap: char-wrap;
-            }
-            Text { text: Editor.saved-more; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; }
+        if !Editor.saving && Editor.saved: SavedCard { }
+        if !Editor.saving && Editor.saved: Text { text: "Drag it into a Discord chat, or copy it and press Ctrl+V there."; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; }
+        if !Editor.saving && Editor.saved: HorizontalLayout {
+            spacing: 6px;
+            Button { text: "Copy"; accessible-label: "Copy the exported file"; icon: Icons.copy; primary: true; horizontal-stretch: 1; clicked => { Editor.copy-saved(); } }
+            Button { text: "Share..."; accessible-label: "Share the exported file"; icon: Icons.share; horizontal-stretch: 1; clicked => { root.release-focus(); Editor.share-saved(); } }
         }
-        if !Editor.saving && Editor.saved: Button { text: "Share"; accessible-label: "Share the exported file"; icon: Icons.share; primary: true; clicked => { root.release-focus(); Editor.share-saved(); } }
         if !Editor.saving && Editor.saved: HorizontalLayout {
             spacing: 6px;
             Button { text: "Show in folder"; accessible-label: "Show the exported file"; icon: Icons.folder; horizontal-stretch: 1; clicked => { Editor.reveal-saved(); } }

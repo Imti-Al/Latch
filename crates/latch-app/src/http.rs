@@ -88,31 +88,31 @@ pub struct Request {
 
 impl Request {
     pub fn get(url: &str) -> Result<Self, Failure> {
-        Self::start(url, None)
+        Self::start(w!("GET"), url, None)
     }
 
     pub fn post(url: &str, body: Body) -> Result<Self, Failure> {
-        Self::start(url, Some(body))
+        Self::start(w!("POST"), url, Some(body))
     }
 
-    fn start(url: &str, body: Option<Body>) -> Result<Self, Failure> {
+    pub fn delete(url: &str) -> Result<Self, Failure> {
+        Self::start(w!("DELETE"), url, None)
+    }
+
+    fn start(verb: PCWSTR, url: &str, body: Option<Body>) -> Result<Self, Failure> {
         let address = Address::parse(url).ok_or(Failure::Unreadable)?;
         let (proxy, flags) = match address.secure {
             true => (WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE),
             false => (WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_OPEN_REQUEST_FLAGS(0)),
         };
-        // What is sent goes to this address and nowhere else.
-        let redirects = match address.secure && body.is_none() {
+        // What is sent or deleted concerns this address and no other.
+        let get = unsafe { verb.as_wide() == w!("GET").as_wide() };
+        let redirects = match address.secure && get {
             true => WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
             false => WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
         };
         // A slow connection needs longer for a piece, and the server for its answer to a large file.
         let patience = if body.is_some() { 60_000 } else { 15_000 };
-        let verb = if body.is_some() {
-            w!("POST")
-        } else {
-            w!("GET")
-        };
         let none = PCWSTR::null();
         let lost = |_| Failure::NoAnswer;
         unsafe {
@@ -148,20 +148,8 @@ impl Request {
                     send(&request, body)?;
                 }
             }
-            let mut status = 0u32;
-            let mut size = size_of::<u32>() as u32;
-            WinHttpReceiveResponse(request.0, std::ptr::null_mut())
-                .and_then(|()| {
-                    WinHttpQueryHeaders(
-                        request.0,
-                        WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                        none,
-                        Some((&raw mut status).cast()),
-                        &mut size,
-                        std::ptr::null_mut(),
-                    )
-                })
-                .map_err(lost)?;
+            WinHttpReceiveResponse(request.0, std::ptr::null_mut()).map_err(lost)?;
+            let status = number(&request, WINHTTP_QUERY_STATUS_CODE).ok_or(Failure::NoAnswer)?;
             Ok(Self {
                 request,
                 _connection: connection,
@@ -169,6 +157,28 @@ impl Request {
                 status,
             })
         }
+    }
+
+    /// After how many seconds the server wants to be asked again.
+    pub fn retry_after(&self) -> Option<u32> {
+        // By its name, as text: WinHTTP does not find this one by its number.
+        let mut text = [0u16; 32];
+        let mut size = size_of_val(&text) as u32;
+        unsafe {
+            WinHttpQueryHeaders(
+                self.request.0,
+                WINHTTP_QUERY_CUSTOM,
+                w!("Retry-After"),
+                Some(text.as_mut_ptr().cast()),
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        }
+        .ok()?;
+        let text = String::from_utf16(&text[..size as usize / 2]).ok()?;
+        // Discord may give parts of a second.
+        let seconds: f32 = text.trim().parse().ok()?;
+        (seconds >= 0.0).then(|| seconds.ceil() as u32)
     }
 
     /// The next bytes of the answer, 0 at its end.
@@ -200,6 +210,24 @@ impl Request {
             }
         }
     }
+}
+
+/// A header of the answer that is a number.
+fn number(request: &Handle, header: u32) -> Option<u32> {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            header | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&raw mut value).cast()),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()?;
+    Some(value)
 }
 
 fn send(request: &Handle, body: Body) -> Result<(), Failure> {

@@ -1,0 +1,285 @@
+// Sharing files with other services: the question where to, what is being sent, and the question before a
+// destination is removed. `sharing` in Rust fills `Share`.
+import { ScrollView } from "std-widgets.slint";
+import { Button, IconButton, Note, Press, Separator, TextField, Tick } from "../../latch-shared/ui/controls.slint";
+import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+import { Around, Dialog, Title } from "dialogs.slint";
+
+export struct DestinationRow { name: string, service: string, detail: string, favourite: bool, ticked: bool, gone: bool }
+
+export global Share {
+    /// The dialog is shown.
+    in-out property <bool> open;
+    in property <string> title;
+    /// A file that goes as it is has more than a destination takes.
+    in property <string> warning;
+    /// A recording is among the files, so the size limit applies.
+    in property <bool> converts;
+    in-out property <string> limit;
+    in-out property <string> problem;
+    /// The same rows in the same order in the dialog and on the page.
+    in property <[DestinationRow]> rows;
+    in property <int> ticked;
+    callback send(int);
+    callback tick(int);
+    callback send-ticked();
+    callback copy();
+    callback manage();
+
+    in property <bool> uploading;
+    in property <string> upload-text;
+    in property <float> progress;
+    in property <string> result;
+    in property <bool> result-warn;
+    in property <bool> can-retry;
+    in property <bool> can-shrink;
+    callback cancel-upload();
+    callback retry();
+    callback shrink();
+    callback dismiss();
+
+    in property <bool> can-connect;
+    in property <bool> connecting;
+    in-out property <string> message;
+    in property <bool> message-warn;
+    /// The row being renamed on the page.
+    in-out property <int> editing: -1;
+    callback connect();
+    callback cancel-connect();
+    callback add-link(string);
+    callback rename(int, string);
+    callback favourite(int);
+    callback test(int);
+    callback ask-remove(int);
+    /// The name in the question; empty while there is none.
+    in-out property <string> removing;
+    /// `true` deletes it at the service too.
+    callback remove(bool);
+}
+
+export component ShareDialog inherits Dialog {
+    title: Share.title;
+    content: share.preferred-height;
+    dismissed => { Share.open = false; }
+
+    Around { reached => { share.last += 1; } }
+    share := VerticalLayout {
+        // Count up to give the keyboard to the first or the last control, whichever that is.
+        property <int> first;
+        property <int> last;
+        property <int> ticked: Share.ticked;
+        // "Send to" goes away when the last tick does.
+        property <bool> send-held;
+        changed ticked => { if (self.ticked == 0 && self.send-held) { self.send-held = false; copy-now.focus(); } }
+        padding: 16px;
+        spacing: 10px;
+        Title { text: Share.title; overflow: elide; min-width: 0px; }
+        if Share.warning != "": Note { text: Share.warning; warn: true; }
+        if Share.converts: HorizontalLayout {
+            spacing: 12px;
+            Text { text: "Largest size (MB)"; color: Theme.text; font-size: Theme.font; vertical-alignment: center; }
+            TextField {
+                property <int> asked: share.first;
+                changed asked => { self.focus(); }
+                text <=> Share.limit;
+                placeholder-text: "No limit";
+                accessible-label: "Largest size for sharing (MB)";
+                edited => { Share.problem = ""; }
+            }
+        }
+        if Share.converts: Note { text: "Recordings become an MP4 of at most this size. The originals stay as they are."; }
+        if Share.rows.length > 0: list := ScrollView {
+            // Five rows, then they scroll; fewer in a low window.
+            preferred-height: min(destinations.preferred-height, 5 * Theme.row + 14px);
+            min-height: min(destinations.preferred-height, 2 * Theme.row + 8px);
+            max-height: self.preferred-height;
+            function reveal(top: length, height: length) {
+                self.content-y = max(min(self.content-y, self.visible-height - top - height), -top);
+            }
+            destinations := VerticalLayout {
+                width: parent.visible-width;
+                // Room for the focus rings, and beside the scroll bar.
+                padding: 3px;
+                padding-right: 12px;
+                alignment: start;
+                spacing: 2px;
+                for row[index] in Share.rows: entry := HorizontalLayout {
+                    spacing: 4px;
+                    Press {
+                        text: "Select " + row.name;
+                        width: Theme.control;
+                        height: Theme.row;
+                        border-radius: Theme.radius;
+                        summon: index == 0 && !Share.converts ? share.first : 0;
+                        accessible-role: checkbox;
+                        accessible-checkable: true;
+                        accessible-checked: row.ticked;
+                        changed has-keyboard => { if (self.has-keyboard) { list.reveal(entry.y, entry.height); } }
+                        clicked => { Share.tick(index); }
+                        Tick { plain: true; on: row.ticked; }
+                    }
+                    Press {
+                        text: row.name;
+                        height: Theme.row;
+                        horizontal-stretch: 1;
+                        border-radius: Theme.radius;
+                        background: self.down ? Theme.pressed : self.hover ? Theme.raised : transparent;
+                        changed has-keyboard => { if (self.has-keyboard) { list.reveal(entry.y, entry.height); } }
+                        clicked => {
+                            if (Share.ticked > 0) { Share.tick(index); }
+                            else { Share.send(index); }
+                        }
+                        HorizontalLayout {
+                            padding-left: 8px;
+                            padding-right: 8px;
+                            spacing: 8px;
+                            opacity: row.gone ? Theme.disabled-opacity : 1;
+                            Text { text: row.name; color: Theme.text; font-size: Theme.font; vertical-alignment: center; overflow: elide; accessible-role: none; }
+                            if row.favourite: VerticalLayout { alignment: center; Icon { width: 13px; height: 13px; path: Icons.star; tint: Theme.favourite; filled: true; } }
+                            Text { text: row.detail; color: Theme.dim; font-size: Theme.small; vertical-alignment: center; horizontal-alignment: right; horizontal-stretch: 1; overflow: elide; min-width: 0px; }
+                        }
+                    }
+                }
+            }
+        }
+        if Share.rows.length == 0: Note { text: "Copy, then press Ctrl+V in any Discord chat, or drag the clip there from the library. To post in a server channel with one click, connect it first."; }
+        if Share.rows.length == 0: HorizontalLayout {
+            alignment: start;
+            Button {
+                text: "Set up Discord";
+                summon: !Share.converts ? share.first : 0;
+                clicked => { Share.open = false; Share.manage(); }
+            }
+        }
+        if Share.problem != "": Note { text: Share.problem; warn: true; }
+        HorizontalLayout {
+            spacing: 8px;
+            if Share.rows.length > 0: Button { text: "Manage..."; clicked => { Share.open = false; Share.manage(); } }
+            Rectangle { horizontal-stretch: 1; }
+            Button { text: "Cancel"; clicked => { Share.open = false; } }
+            copy-now := Button {
+                property <int> asked: share.last;
+                changed asked => { if (Share.ticked == 0) { self.focus(); } }
+                text: "Copy";
+                accessible-label: "Copy for sharing";
+                primary: Share.ticked == 0;
+                clicked => { Share.copy(); }
+                init => { self.focus(); }
+            }
+            if Share.ticked > 0: Button {
+                text: "Send to " + Share.ticked;
+                accessible-label: "Send to selected";
+                primary: true;
+                summon: share.last;
+                changed has-keyboard => { share.send-held = self.has-keyboard; }
+                clicked => { Share.send-ticked(); }
+            }
+        }
+    }
+    Around { reached => { share.first += 1; } }
+}
+
+/// What is being sent, and then how it went.
+export component UploadBar inherits Rectangle {
+    /// A button that had the keyboard is gone or used.
+    callback lost-focus;
+    property <int> held;
+    property <bool> uploading: Share.uploading;
+    property <string> result: Share.result;
+    function release() { if (root.held > 0) { root.held = 0; root.lost-focus(); } }
+    changed uploading => { root.release(); }
+    changed result => { root.release(); }
+    height: 40px;
+    background: Theme.surface;
+    Separator { y: 0; }
+    if Share.uploading: HorizontalLayout {
+        padding-left: Theme.pad;
+        padding-right: Theme.pad;
+        spacing: 10px;
+        Text { text: Share.upload-text; color: Theme.text; font-size: Theme.font; vertical-alignment: center; overflow: elide; }
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            Rectangle {
+                height: 5px;
+                min-width: 80px;
+                border-radius: 2.5px;
+                clip: true;
+                background: Theme.raised;
+                Rectangle { x: 0; width: parent.width * clamp(Share.progress, 0, 1); background: Theme.accent; }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Cancel";
+                accessible-label: "Cancel upload";
+                changed has-keyboard => { root.held += self.has-keyboard ? 1 : -1; }
+                clicked => { root.lost-focus(); Share.cancel-upload(); }
+            }
+        }
+    }
+    if !Share.uploading: HorizontalLayout {
+        padding-left: Theme.pad;
+        padding-right: Theme.pad;
+        spacing: 8px;
+        Text { text: Share.result; color: Share.result-warn ? Theme.warning : Theme.text; font-size: Theme.font; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; min-width: 0px; }
+        if Share.can-retry: VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Try again";
+                changed has-keyboard => { root.held += self.has-keyboard ? 1 : -1; }
+                clicked => { root.lost-focus(); Share.retry(); }
+            }
+        }
+        if Share.can-shrink: VerticalLayout {
+            alignment: center;
+            Button {
+                text: "Send a smaller copy";
+                changed has-keyboard => { root.held += self.has-keyboard ? 1 : -1; }
+                clicked => { root.lost-focus(); Share.shrink(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                text: "Dismiss";
+                icon: Icons.close;
+                changed has-keyboard => { root.held += self.has-keyboard ? 1 : -1; }
+                clicked => { root.lost-focus(); Share.dismiss(); }
+            }
+        }
+    }
+}
+
+export component RemoveQuestion inherits Rectangle {
+    background: Theme.scrim;
+    TouchArea { }
+    Rectangle {
+        width: min(460px, root.width - 32px);
+        height: question.preferred-height;
+        border-radius: 8px;
+        border-width: 1px;
+        border-color: Theme.line;
+        background: Theme.surface;
+        accessible-role: groupbox;
+        accessible-label: "Remove " + Share.removing + "?";
+        Around { reached => { delete.focus(); } }
+        question := VerticalLayout {
+            padding: 18px;
+            spacing: 12px;
+            Title { text: "Remove " + Share.removing + "?"; wrap: word-wrap; min-width: 0px; }
+            Note { text: "Clips already sent stay in the channel."; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                cancel := Button { text: "Cancel"; clicked => { Share.removing = ""; } }
+                Button { text: "Only from Latch"; clicked => { Share.remove(false); Share.removing = ""; } }
+                delete := Button { text: "Also delete the webhook"; clicked => { Share.remove(true); Share.removing = ""; } }
+                init => { cancel.focus(); }
+            }
+        }
+        Around { reached => { cancel.focus(); } }
+    }
+}

@@ -7,6 +7,11 @@ $env:PATH = "$root\third_party\ffmpeg\bin;$root\.tooling\llvm\bin;$env:CARGO_HOM
 # Programs name source files in their panic messages: keep the folder of this checkout out of them. Added to the
 # flags in .cargo\config.toml. shortcut: skipped for a folder with a space, which this variable cannot hold.
 if ($root -notmatch '\s') { $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "--remap-path-prefix=$root=latch" }
+# Discord counts the ID of an application as a credential that open source projects must not contain, so it is in a
+# file that Git ignores. Without it "Connect Discord" is switched off; webhook links still work.
+# tools\installer.ps1 leaves it out of what is given to others.
+$discord = "$root\.tooling\discord-app-id.txt"
+if (-not $env:LATCH_DISCORD_APP_ID -and (Test-Path $discord)) { $env:LATCH_DISCORD_APP_ID = (Get-Content $discord -Raw).Trim() }
 # bindgen (ffmpeg-sys-next) lets clang pick the newest Windows SDK; an incomplete one (no ucrt,
 # e.g. 10.0.28000.0) breaks bindings. Point clang at the newest SDK with ucrt.
 $ucrt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\include\*\ucrt\errno.h" -ErrorAction SilentlyContinue |

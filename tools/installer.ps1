@@ -3,6 +3,8 @@
 #   powershell -NoProfile -File tools\installer.ps1
 # The version is the one in Cargo.toml, with "-modified" if the tree has uncommitted changes, or -Version.
 # -From uses the program files in a folder instead of building; -SkipBuild uses target\release as it is.
+# An installer is for other people, so it never has the ID of the application at Discord (tools\env.ps1): the programs are
+# built without it, and none that contains it is packed.
 # tools\installer\Latch-tester-guide.html is included, with a Start menu shortcut, if it exists.
 param([string]$Version, [string]$From, [switch]$SkipBuild, [string]$OutDir, [string]$Guide)
 $ErrorActionPreference = 'Stop'
@@ -17,10 +19,16 @@ if (-not $Version) {
     if (git status --porcelain --untracked-files=no) { $Version += '-modified' }
 }
 
+# Names of their own: env.ps1 sets variables here too.
+$idFile = "$root\.tooling\discord-app-id.txt"
+$secretIds = @($env:LATCH_DISCORD_APP_ID; if (Test-Path $idFile) { Get-Content $idFile -Raw }) | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique
 if (-not $From -and -not $SkipBuild) {
     . "$root\tools\env.ps1"
+    $private = $env:LATCH_DISCORD_APP_ID
+    Remove-Item Env:LATCH_DISCORD_APP_ID -ErrorAction SilentlyContinue
     $ErrorActionPreference = 'Continue'   # cargo writes progress to stderr
-    cargo build --workspace --release 2>&1 | Select-String '^(error|warning)' -Context 0, 8
+    try { cargo build --workspace --release 2>&1 | Select-String '^(error|warning)' -Context 0, 8 }
+    finally { if ($private) { $env:LATCH_DISCORD_APP_ID = $private } }   # the shell may go on with private builds
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     $ErrorActionPreference = 'Stop'
 }
@@ -43,6 +51,11 @@ if (Test-Path $Guide) { Copy-Item $Guide "$stage\Latch-tester-guide.html" }
 foreach ($name in (Get-ChildItem $stage\* -Include 'latch*.exe', 'latch*.dll').Name) {
     $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$stage\$name"))
     if ($text -match '(?i)(vcruntime|msvcp)140\w*\.dll') { throw "$name needs $($Matches[0]), which a clean PC does not have." }
+}
+foreach ($file in Get-ChildItem $stage -Recurse -File) {
+    # Without the zero bytes UTF-16 text reads like the rest.
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file.FullName)).Replace("`0", '')
+    foreach ($id in $secretIds) { if ($text.Contains($id)) { throw "$($file.Name) contains the Discord application ID. Build without -SkipBuild and -From." } }
 }
 
 $numbers = [regex]::Match($Version, '^(\d+)\.(\d+)\.(\d+)')

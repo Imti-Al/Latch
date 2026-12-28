@@ -25,7 +25,7 @@ use crate::selection::Selection;
 use crate::trim::clip_source;
 use crate::{
     App, DetailRow, Editor, FileRow, FolderEntry, InfoRow, Library, LibraryRow, Opening, Theme,
-    app_window, editor, refill, settings, share, shell,
+    app_window, editor, refill, settings, share_page, shell,
 };
 
 /// A changed file gets a new picture and length.
@@ -1086,6 +1086,7 @@ pub fn act_on(ui: &App, path: &Path, action: &str) {
         (None, _) => ui.set_notice("The file is no longer in the library.".into()),
         (Some(file), "favourite") => favour(ui, &[file]),
         (Some(file), "delete") => ask_delete(ui, &[file]),
+        (Some(file), "share" | "copy" | "drag") => share(ui, &[file], action),
         (Some(file), action) => act_on_file(ui, file, action),
     }
 }
@@ -1178,12 +1179,21 @@ fn act(ui: &App, index: i32, action: &str) {
         (_, []) => {}
         ("favourite", files) => favour(ui, files),
         ("delete", files) => ask_delete(ui, files),
-        ("share", files) => {
-            let ready = files.iter().filter(|file| !file.busy);
-            share::ask(ui, ready.map(|file| file.path.clone()).collect());
-        }
+        ("share" | "copy" | "drag", files) => share(ui, files, action),
         ("export", files) if files.len() > 1 || index == -2 => ask_export(ui, files),
         (action, [file, ..]) => act_on_file(ui, file.clone(), action),
+    }
+}
+
+/// Opens the share dialog, or copies or drags the files at once.
+fn share(ui: &App, files: &[Recording], action: &str) {
+    let ready = files.iter().filter(|file| !file.busy);
+    let ready: Vec<PathBuf> = ready.map(|file| file.path.clone()).collect();
+    match action {
+        _ if ready.is_empty() => {}
+        "copy" => share_page::copy(ui, ready),
+        "drag" => share_page::drag(ui, ready),
+        _ => share_page::ask(ui, ready),
     }
 }
 

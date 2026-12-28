@@ -20,7 +20,7 @@ use crate::trim::{self, Mp4, Target};
 use crate::waveform::{self, Colours, Waveform};
 use crate::{
     App, Editor, PLAYER_PAGE, PartRow, Theme, TrackRow, gallery, library, model, refill, settings,
-    share, shell,
+    share_page, shell,
 };
 
 /// How a recording is opened.
@@ -118,7 +118,7 @@ thread_local! {
     static EXPORT: RefCell<Export> = RefCell::default();
     /// Waits until an edit stays the same for a moment.
     static STORING: slint::Timer = slint::Timer::default();
-    /// Set while files are being saved or sent; storing `true` cancels it.
+    /// Set while files are being saved; storing `true` cancels it.
     static SAVING: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
@@ -946,32 +946,24 @@ fn whole_files(files: Vec<PathBuf>, merge_audio: bool, limit: Option<u64>) -> Ve
     jobs.collect()
 }
 
-/// Shows that files are being saved or sent, unless that is going on already. Storing `true` in the result
-/// cancels it.
-pub fn begin(ui: &App, text: &str, sending: bool) -> Option<Arc<AtomicBool>> {
+/// Shows that files are being saved, unless that is going on already. Storing `true` in the result cancels it.
+fn begin(ui: &App) -> Option<Arc<AtomicBool>> {
     if SAVING.with_borrow(Option::is_some) {
         return None;
     }
     let cancelled = Arc::new(AtomicBool::new(false));
     SAVING.set(Some(cancelled.clone()));
-    show_progress(ui, 0.0, text);
-    let view = ui.global::<Editor>();
-    view.set_sending(sending);
-    view.set_saving(true);
+    show_progress(ui, 0.0, "Exporting 0 %");
+    ui.global::<Editor>().set_saving(true);
     ui.set_notice("".into());
     ui.set_note("".into());
     Some(cancelled)
 }
 
-pub fn show_progress(ui: &App, share: f32, text: &str) {
+fn show_progress(ui: &App, share: f32, text: &str) {
     let view = ui.global::<Editor>();
     view.set_progress(share);
     view.set_saving_text(text.into());
-}
-
-pub fn end(ui: &App) {
-    SAVING.set(None);
-    ui.global::<Editor>().set_saving(false);
 }
 
 /// Saves the files one after the other on their own thread. It goes on when the player is left.
@@ -979,7 +971,7 @@ fn save(ui: &App, jobs: Vec<Job>, after: After) {
     if jobs.is_empty() {
         return;
     }
-    let Some(cancelled) = begin(ui, "Exporting 0 %", false) else {
+    let Some(cancelled) = begin(ui) else {
         return;
     };
     if matches!(after, After::Report(_)) {
@@ -1024,7 +1016,8 @@ fn save(ui: &App, jobs: Vec<Job>, after: After) {
             }
         }
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            end(&ui);
+            SAVING.set(None);
+            ui.global::<Editor>().set_saving(false);
             let failure = failure.map(|error| match saved.len() {
                 0 => error,
                 done => format!("{done} of {count} files were saved. {error}"),
@@ -1340,7 +1333,15 @@ pub fn connect(ui: &App) {
     });
     on!(on_share_saved, |ui| {
         let saved = EXPORT.with_borrow(|export| export.saved.clone());
-        share::ask(&ui, saved);
+        share_page::ask(&ui, saved);
+    });
+    on!(on_copy_saved, |ui| {
+        let saved = EXPORT.with_borrow(|export| export.saved.clone());
+        share_page::copy(&ui, saved);
+    });
+    on!(on_drag_saved, |ui| {
+        let saved = EXPORT.with_borrow(|export| export.saved.clone());
+        share_page::drag(&ui, saved);
     });
     view.on_clock(|seconds| {
         // Whole seconds that have passed, like the players people know.
@@ -1352,10 +1353,15 @@ pub fn connect(ui: &App) {
             let running = saving.as_ref();
             running.is_some_and(|cancelled| !cancelled.load(Ordering::Relaxed))
         });
-        if let (true, Some(ui)) = (saving, weak.upgrade()) {
-            ui.set_notice(
-                "A file is still being saved or sent. Cancel it or wait to close Latch.".into(),
-            );
+        let running = match (saving, share_page::sending()) {
+            (true, _) => "saved",
+            (_, true) => "sent",
+            _ => return slint::CloseRequestResponse::HideWindow,
+        };
+        if let Some(ui) = weak.upgrade() {
+            let text =
+                format!("A file is still being {running}. Cancel it or wait to close Latch.");
+            ui.set_notice(text.into());
             return slint::CloseRequestResponse::KeepWindowShown;
         }
         slint::CloseRequestResponse::HideWindow

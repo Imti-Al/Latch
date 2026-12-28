@@ -10,7 +10,8 @@ use slint::platform::{Key, WindowEvent};
 use slint::{ComponentHandle, Model, PhysicalSize, Rgb8Pixel, SharedString};
 
 use crate::library_test::Page;
-use crate::{Editor, Library, Settings, gallery, settings, trim};
+use crate::share_page::PAGE;
+use crate::{Editor, Library, Settings, Share, gallery, settings, trim};
 
 const SIZES: [(InterfaceSize, &str); 3] = [
     (InterfaceSize::Compact, "compact"),
@@ -231,34 +232,78 @@ fn share_dialog(folder: PathBuf) {
     };
     look.configure(&look.folder.join("out"));
     settings::connect(&look.ui);
-    crate::share::connect(&look.ui);
+    crate::share_page::connect(&look.ui);
     look.size(1200.0, 760.0, 1.0);
     look.appearance(InterfaceSize::Normal, Colours::BlueGrey);
     look.scan();
-    let (ui, view) = (&look.ui, look.library());
-    for name in ["Clips", "A channel with quite a long name for its row"] {
-        let link = "https://discord.com/api/webhooks/123/test-token";
-        view.invoke_add_contact(name.into(), link.into());
-        assert_eq!(view.get_problem(), "");
+    let (ui, view, share) = (&look.ui, look.library(), look.ui.global::<Share>());
+    let least = |size, theme| {
+        look.appearance(size, theme);
+        look.size(ui.get_least_width(), ui.get_least_height(), 1.0);
+    };
+    least(InterfaceSize::Normal, Colours::BlueGrey);
+    view.invoke_act(0, "share".into());
+    assert!(share.get_open());
+    look.save("min-dialog-share-none");
+    look.key(Key::Escape);
+    ui.invoke_navigate(PAGE);
+    look.save("min-settings-integrations-none");
+    // A build without the ID of the application, as for others.
+    let could = share.get_can_connect();
+    share.set_can_connect(false);
+    look.save("min-settings-integrations-public");
+    if !could {
+        // Even past the button that is off.
+        share.invoke_connect();
+        assert!(!share.get_connecting());
     }
+    share.set_can_connect(could);
+    let long = "A channel with quite a long name for its row, which goes on";
+    for (index, name) in ["Clips", long, "Raid", "Friends", "Highlights", "Six"]
+        .iter()
+        .enumerate()
+    {
+        share.invoke_add_link("https://discord.com/api/webhooks/123/test-token".into());
+        assert!(!share.get_message_warn(), "{}", share.get_message());
+        let row = share.get_editing();
+        assert!(row >= 0, "a new one is named first");
+        share.invoke_rename(row, (*name).into());
+        assert_eq!(
+            (share.get_editing(), share.get_rows().row_count()),
+            (-1, index + 1)
+        );
+    }
+    // Another order must not give the name being typed to another one.
+    share.set_editing(5);
+    share.invoke_favourite(3);
+    assert_eq!(share.get_editing(), -1);
+    assert!(share.get_rows().row_data(0).unwrap().favourite);
 
     for (size, name) in SIZES {
-        look.appearance(size, Colours::BlueGrey);
-        look.size(ui.get_least_width(), ui.get_least_height(), 1.0);
+        least(size, Colours::BlueGrey);
+        ui.invoke_navigate(0);
         for (index, kind) in [(0, "mp4"), (1, "mkv")] {
             view.invoke_act(index, "share".into());
-            look.until(kind, |view| view.get_dialog() == 4);
-            assert_eq!(view.get_share_converts(), kind == "mkv");
-            assert_eq!(view.get_share_warning().contains("Discord"), kind == "mp4");
+            look.until(kind, |_| share.get_open());
+            assert_eq!(share.get_converts(), kind == "mkv");
+            assert_eq!(share.get_warning().contains("Discord"), kind == "mp4");
+            share.invoke_tick(1);
+            assert_eq!(share.get_ticked(), 1);
             look.save(&format!("min-{name}-dialog-share-{kind}"));
-            view.set_share_adding(true);
-            look.save(&format!("min-{name}-dialog-share-{kind}-add"));
             look.key(Key::Escape);
-            assert_eq!(view.get_dialog(), 0, "{kind}");
+            assert!(!share.get_open(), "{kind}");
         }
+        ui.invoke_navigate(PAGE);
+        look.save(&format!("min-{name}-settings-integrations"));
+        share.invoke_ask_remove(0);
+        look.save(&format!("min-{name}-dialog-remove"));
+        look.key(Key::Escape);
+        assert_eq!(share.get_removing(), "");
     }
 
     look.size(1000.0, 760.0, 1.0);
+    walk(&look, "integrations");
+    ui.invoke_navigate(0);
     look.key(Key::Escape);
     look.key(Key::RightArrow);
     look.key(Key::RightArrow);
@@ -267,12 +312,33 @@ fn share_dialog(folder: PathBuf) {
     assert!(file >= 0);
     look.key("s");
     look.settle();
-    assert_eq!(view.get_dialog(), 4, "S shares the file");
+    assert!(share.get_open(), "S shares the file");
     walk(&look, "share");
-    assert_eq!(view.get_dialog(), 4);
+    assert!(share.get_open());
     look.key(Key::Escape);
     look.settle();
-    assert_eq!((view.get_dialog(), view.get_file_focused()), (0, file));
+    assert_eq!((share.get_open(), view.get_file_focused()), (false, file));
+
+    share.set_upload_text("Sending a.mp4 to Clips, 40 %".into());
+    share.set_progress(0.4);
+    share.set_uploading(true);
+    look.save("bar-sending");
+    share.set_uploading(false);
+    share.set_result("Raid: 21 MB is too large for this destination.".into());
+    share.set_result_warn(true);
+    share.set_can_shrink(true);
+    look.save("bar-refused");
+    share.set_result("".into());
+
+    let editor = ui.global::<Editor>();
+    view.invoke_act(1, "export".into());
+    look.until("the player opens", |_| editor.get_duration() > 5.0);
+    editor.set_saved_names(crate::model(vec![
+        "valheim_2026-01-01_03-04-05_Replay.mp4".into(),
+    ]));
+    editor.set_saved_more("18 MB, 0:06 long".into());
+    editor.set_saved(true);
+    look.save("export-saved");
 }
 
 fn look(folder: PathBuf) {

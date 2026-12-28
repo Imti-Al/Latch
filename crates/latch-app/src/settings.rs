@@ -22,7 +22,8 @@ use slint::{ComponentHandle, Global, Model, ModelRc, SharedString, Timer, TimerM
 
 use crate::{
     App, FoundSetting, GameDefaults, GameRow, GameSettings, NumberSetting, Settings, Theme,
-    app_window, editor, gallery, library, model, plain, refill, send, start_engine, update_page,
+    app_window, editor, gallery, library, model, plain, refill, send, share_page, start_engine,
+    update_page,
 };
 
 /// `App.page` of the pages named here.
@@ -542,6 +543,13 @@ impl Entry {
     }
 }
 
+/// Rows of pages in files of their own.
+#[rustfmt::skip]
+const ELSEWHERE: &[Entry] = &[
+    entry(share_page::PAGE, "Discord", "Connect Discord", "", "integration share webhook server channel send clip"),
+    entry(share_page::PAGE, "Destinations", "Destinations", "", "integration share discord favourite rename remove"),
+];
+
 /// Everything the search finds. A test compares it with the rows in settings.slint.
 #[rustfmt::skip]
 const INDEX: &[Entry] = &[
@@ -615,6 +623,7 @@ fn page_name(page: i32) -> &'static str {
         APPEARANCE_PAGE => "Appearance",
         STORAGE_PAGE => "Storage",
         NOTIFICATIONS_PAGE => "Notifications",
+        share_page::PAGE => "Integrations",
         _ => "General",
     }
 }
@@ -631,6 +640,7 @@ fn find(query: &str, games: &[GameRow], one_target: bool) -> Vec<FoundSetting> {
     };
     let settings = INDEX
         .iter()
+        .chain(ELSEWHERE)
         // This row is only there for some sources.
         .filter(|entry| one_target || entry.key != "Captured window or display")
         .map(|entry| {

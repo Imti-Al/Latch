@@ -84,8 +84,6 @@ export global Editor {
     in property <bool> expected-warn;
     in property <string> export-text;
     in property <bool> saving;
-    /// What `saving` is about goes to Discord.
-    in property <bool> sending;
     in property <float> progress;
     in property <string> saving-text;
     in property <bool> saved;
@@ -109,7 +107,7 @@ export global Editor {
     callback editing-changed(bool);
     callback full-changed(bool);
     callback side-changed(bool);
-    /// "rename", "delete", "favourite", "reveal" or "open".
+    /// "rename", "delete", "favourite", "share", "copy", "reveal" or "open".
     callback act(string);
 
     /// Marks the picture shown as the end (true) or the start.
@@ -154,6 +152,8 @@ export global Editor {
     callback again;
     callback reveal-saved;
     callback share-saved;
+    callback copy-saved;
+    callback drag-saved;
 
     pure callback clock(float) -> string;
 

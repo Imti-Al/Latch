@@ -1,0 +1,111 @@
+// The settings page of the services that files can be shared with.
+import { Button, Card, Heading, IconButton, Note, Press, Separator, SettingRow, TextField } from "../../latch-shared/ui/controls.slint";
+import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
+import { Theme } from "../../latch-shared/ui/theme.slint";
+import { Share } from "share.slint";
+
+export component IntegrationsPage inherits VerticalLayout {
+    /// A control that had the keyboard is gone.
+    callback lost-focus;
+    alignment: start;
+    spacing: Theme.gap;
+
+    property <bool> adding;
+    property <int> count: Share.rows.length;
+    // The link was taken.
+    changed count => { if (self.adding) { self.adding = false; root.lost-focus(); } }
+    property <bool> cancel-held;
+    property <bool> connecting: Share.connecting;
+    changed connecting => { if (!self.connecting && self.cancel-held) { self.cancel-held = false; root.lost-focus(); } }
+
+    Card {
+        Heading { text: "Discord"; }
+        Note { text: "Sends clips to channels of servers where you may manage webhooks. For friends and group chats, drag a clip into the chat, or use Copy and paste it there."; }
+        if !Share.connecting: HorizontalLayout {
+            alignment: start;
+            Button { text: "Connect Discord"; primary: true; enabled: Share.can-connect; clicked => { root.lost-focus(); Share.connect(); } }
+        }
+        if !Share.can-connect: Note { text: "Not available yet: waiting for Discord's approval. You can add a webhook link meanwhile."; }
+        if Share.connecting: SettingRow {
+            name: "Choose a server and channel in your browser.";
+            Button {
+                text: "Cancel";
+                changed has-keyboard => { root.cancel-held = self.has-keyboard; }
+                clicked => { root.lost-focus(); Share.cancel-connect(); }
+            }
+        }
+        if !root.adding: HorizontalLayout {
+            alignment: start;
+            Button { text: "Add webhook link"; clicked => { Share.message = ""; root.adding = true; } }
+        }
+        if root.adding: HorizontalLayout {
+            spacing: 8px;
+            link := TextField {
+                accessible-label: "Webhook link";
+                placeholder-text: "Webhook link";
+                edited => { Share.message = ""; }
+                accepted(text) => { Share.add-link(text); }
+                init => { self.focus(); }
+            }
+            Button { text: "Add"; clicked => { Share.add-link(link.text); } }
+        }
+        if Share.message != "": Note { text: Share.message; warn: Share.message-warn; }
+    }
+
+    Card {
+        Heading { text: "Destinations"; }
+        if Share.rows.length == 0: Note { text: Share.can-connect ? "No destinations yet. Connect Discord or add a webhook link." : "No destinations yet. Add a webhook link."; }
+        for row[index] in Share.rows: VerticalLayout {
+            spacing: 8px;
+            if index > 0: Separator { }
+            HorizontalLayout {
+                spacing: 8px;
+                VerticalLayout {
+                    alignment: center;
+                    Press {
+                        text: "Favourite " + row.name;
+                        width: Theme.control;
+                        height: Theme.control;
+                        border-radius: Theme.radius;
+                        background: self.down ? Theme.pressed : self.hover ? Theme.raised : transparent;
+                        accessible-role: checkbox;
+                        accessible-checkable: true;
+                        accessible-checked: row.favourite;
+                        clicked => { Share.favourite(index); }
+                        Icon { path: Icons.star; tint: row.favourite ? Theme.favourite : Theme.faint; filled: row.favourite; }
+                    }
+                }
+                if Share.editing != index: VerticalLayout {
+                    alignment: center;
+                    horizontal-stretch: 1;
+                    Text { text: row.name; color: Theme.text; font-size: Theme.font; overflow: elide; }
+                    if row.detail != "": Note { text: row.detail; warn: row.gone; }
+                }
+                if Share.editing == index: HorizontalLayout {
+                    spacing: 8px;
+                    horizontal-stretch: 1;
+                    name := TextField {
+                        text: row.name;
+                        accessible-label: "Destination name";
+                        edited => { Share.message = ""; }
+                        accepted(text) => { Share.rename(index, text); }
+                        init => { self.focus(); self.select-all(); }
+                    }
+                    VerticalLayout {
+                        alignment: center;
+                        Button { text: "Save"; clicked => { Share.rename(index, name.text); } }
+                    }
+                }
+                VerticalLayout {
+                    alignment: center;
+                    HorizontalLayout {
+                        spacing: 2px;
+                        IconButton { text: "Rename " + row.name; hint: "Rename"; icon: Icons.rename; clicked => { Share.message = ""; Share.editing = index; } }
+                        IconButton { text: "Test " + row.name; hint: "Check that it still exists"; icon: Icons.tick; clicked => { Share.test(index); } }
+                        IconButton { text: "Remove " + row.name; hint: "Remove"; icon: Icons.delete; clicked => { Share.ask-remove(index); } }
+                    }
+                }
+            }
+        }
+    }
+}

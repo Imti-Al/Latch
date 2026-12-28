@@ -4,6 +4,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Button, Card, Chip, Chips, Dropdown, Heading, ListRow, Note, Press, Separator, SettingRow, Switch, TextField } from "../../latch-shared/ui/controls.slint";
 import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
 import { Theme } from "../../latch-shared/ui/theme.slint";
+import { IntegrationsPage } from "integrations.slint";
 
 /// A number with a few fixed choices: the one that is set (-1 for another number) and the number itself.
 export struct NumberSetting { options: [string], selected: int, value: string }
@@ -1021,7 +1022,7 @@ export component SettingsSidebar inherits VerticalLayout {
     for group in [
         { name: "Recording", pages: [{ page: 1, name: "Capture", icon: Icons.capture }, { page: 5, name: "Games", icon: Icons.game }, { page: 2, name: "Audio", icon: Icons.microphone }, { page: 3, name: "Shortcuts", icon: Icons.keyboard }] },
         { name: "Files", pages: [{ page: 8, name: "Storage", icon: Icons.storage }] },
-        { name: "App", pages: [{ page: 7, name: "Appearance", icon: Icons.appearance }, { page: 9, name: "Notifications", icon: Icons.notifications }, { page: 4, name: "General", icon: Icons.general }] },
+        { name: "App", pages: [{ page: 7, name: "Appearance", icon: Icons.appearance }, { page: 9, name: "Notifications", icon: Icons.notifications }, { page: 10, name: "Integrations", icon: Icons.integrations }, { page: 4, name: "General", icon: Icons.general }] },
     ]: VerticalLayout {
         spacing: 2px;
         HorizontalLayout { padding-left: 10px; padding-bottom: 4px; Group { text: group.name; } }
@@ -1056,7 +1057,7 @@ export component SettingsPage inherits Rectangle {
             padding-right: Theme.pad;
             spacing: 10px;
             Text {
-                text: root.searching ? "Search" : root.page == 1 ? "Capture" : root.page == 2 ? "Audio" : root.page == 3 ? "Shortcuts" : root.page == 5 ? "Games" : root.page == 7 ? "Appearance" : root.page == 8 ? "Storage" : root.page == 9 ? "Notifications" : "General";
+                text: root.searching ? "Search" : root.page == 1 ? "Capture" : root.page == 2 ? "Audio" : root.page == 3 ? "Shortcuts" : root.page == 5 ? "Games" : root.page == 7 ? "Appearance" : root.page == 8 ? "Storage" : root.page == 9 ? "Notifications" : root.page == 10 ? "Integrations" : "General";
                 color: Theme.text;
                 font-size: Theme.title;
                 font-weight: 600;
@@ -1085,7 +1086,7 @@ export component SettingsPage inherits Rectangle {
                     spacing: Theme.gap;
                     max-width: 820px;
                     horizontal-stretch: 1000;
-                    if !root.searching && !Settings.online && !Settings.starting: Rectangle {
+                    if !root.searching && root.page != 10 && !Settings.online && !Settings.starting: Rectangle {
                         border-radius: Theme.card-radius;
                         border-width: 1px;
                         border-color: Theme.warning;
@@ -1108,6 +1109,7 @@ export component SettingsPage inherits Rectangle {
                     if !root.searching && root.page == 7: AppearancePage { }
                     if !root.searching && root.page == 8: StoragePage { }
                     if !root.searching && root.page == 9: NotificationsPage { }
+                    if !root.searching && root.page == 10: IntegrationsPage { lost-focus => { Settings.focus-asked += 1; } }
                 }
                 Rectangle { }
             }

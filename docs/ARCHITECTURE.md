@@ -366,7 +366,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   `replay{mode,duration_seconds,memory_bytes}`, `audio{system,microphone,system_device,microphone_device,microphone_mode,tracks}`,
   `export_audio` (`ask`, `merge`, `separate`; used by the app only), `start_engine_with_app` and `check_for_updates` (used by the app only),
   `hotkeys{save_replay,toggle_recording,toggle_replay,toggle_sidebar,screenshot,push_to_talk,open_popup,switch_source}` (only `open_popup` and `switch_source` may be empty = no shortcut, their default). Unknown/missing keys use defaults.
-- The app's own state: `%APPDATA%\Latch\app.json`; a favourite is marked in the file itself; a project is `<recording>.mkv.latch` beside its recording; contacts for sharing are in `%APPDATA%\Latch\share.json` (all s8).
+- The app's own state: `%APPDATA%\Latch\app.json`; a favourite is marked in the file itself; a project is `<recording>.mkv.latch` beside its recording; destinations for sharing are in `%APPDATA%\Latch\share.json` (all s8).
 - Engine log (only with `--background`): `%APPDATA%\Latch\engine.log`.
 - Start with Windows: HKCU `Run` value `Latch` = `"<engine exe>" --background`, written via `reg.exe`
   (shortcut: swap for the registry API if startup handling grows). State is cached in the engine; toggle via IPC
@@ -591,15 +591,26 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
     **During a capture** it is not throttled: next to an export that encodes 4K, a second 4K encode with settings like the
     engine's still ran at 115 fps (286 alone) and one paced at 60 fps kept up; compute load 4-10 %. Cards with one encoder
     should have about half of that (not tried). Not measured: the engine itself, and a game's frame rate.
-  - *Sharing (2026-12-28, `share.rs`, `clipboard.rs`; in the library and after an export, not in the popup or sidebar):* one dialog copies the files or hands them to a saved Discord contact.
-    Copy puts them on the clipboard as Explorer does (`CF_HDROP`). An MKV first becomes an MP4 (H.264, merged sound) by a normal export next to it, within the limit typed in the dialog (remembered,
-    default 20 MB); that file is used again while the app runs. MP4s and screenshots go as they are, neither checked against the limit nor encoded again, as whoever exported them chose the size; over 20 MiB
-    the dialog warns of Discord's limit: 20 MiB per file for users, bots and webhooks since 2026-09-03 (looked up 2026-12-28, [change log](https://docs.discord.com/developers/change-log),
-    [reference](https://docs.discord.com/developers/reference); more with Nitro and boosts, figures not confirmed on Discord's pages).
-    A contact is a chat link or a webhook link. For a chat (friend, group, channel) the files are copied and the chat is opened for the user to paste (`discord://-/channels/...`, a form Discord
-    does not document; the web page if no program takes `discord:`). A webhook (made with Manage Webhooks) gets the files directly, posted under the webhook's name, with the export's progress and Cancel.
-    Contacts and limit are the app's own (`share.json`, s6), last used first; webhook links are encrypted for the Windows user (DPAPI), as anyone with one can post.
-    Nothing is sent unless the user presses it. Tests: `LATCH_SHARE_URL` replaces Discord's address, on `http://127.0.0.1:<port>/` only.
+  - *Sharing (2026-12-28; library, player and finished export, not in the popup or sidebar):* three ways, all only when the user acts.
+    - **Drag** (`drag.rs`): files in the library (one of several selected ones takes all), the picture of the player and the card of a finished export can be dragged into another program as a copy. Slint has no drags to other
+      programs, so it is `SHDoDragDrop` with the shell's own data object. That call lasts until the button is released; it starts from a Windows timer instead of a Slint event, so that the window goes on drawing. OLE
+      takes the release of the button, so the window gets `PointerExited` before, and `WM_LBUTTONUP` and `PointerExited` again after it. `Press.draggable` tells a drag from a click (4 px).
+    - **Copy** (`clipboard.rs`): puts the files on the clipboard as Explorer does (`CF_HDROP`). Discord in a browser pastes only the first of several files, which the note says; dragging gives it all.
+    - **Send** (`sharing\`): to one or several saved destinations, by a click in the dialog.
+    - An MKV becomes an MP4 (H.264, merged sound) by a normal export next to it before it is copied or sent, within the limit typed in the dialog (remembered, default 20 MB); that file is used again while the app runs. There
+      is no time for that in a drag, so a recording goes as the MP4 made before, or not at all with an explanation. MP4s and screenshots go as they are; the dialog warns when one has more than a destination takes.
+    - `sharing\` knows neither the window nor exports: `store.rs` keeps the destinations (`share.json`, s6; what is needed to send is encrypted for the Windows user with DPAPI, entries it cannot read stay in the file, a damaged
+      file is never replaced), `queue.rs` sends one file after the other on its own thread with its own progress and Cancel (exports go on beside it; the app asks before it closes or updates during either), and a service
+      is a `Provider`. `share_page.rs` connects them with the dialog, the bar at the bottom of the window and the settings page Integrations.
+    - Discord (`sharing\discord.rs`) is an optional provider for channels of servers where the user may manage webhooks. "Connect Discord" opens Discord's page in the browser (OAuth2 with PKCE, scope `webhook.incoming`, no client
+      secret); `signin.rs` waits for the answer on 127.0.0.1 (port 47811, 47812 or 47813, at most 5 minutes, only a request with the right `state`). Only the webhook is kept; the tokens for the account are dropped. A pasted webhook link
+      works too. Removing a destination asks first, and deletes the webhook at Discord only if the user chooses that.
+    - Discord takes 20 MiB per file from a webhook ([reference](https://docs.discord.com/developers/reference)); the level of a server cannot be read with a webhook. So a destination begins with 20 MiB and learns: a larger file that
+      arrives raises it, a refusal (413 or 40005) lowers it and offers to send a smaller copy.
+    - Friends and group chats cannot be reached by a program: Discord offers other programs no way to send a file as the user. Hence dragging and copying. Latch never uses the user's account token and never operates Discord's window.
+    - The ID of the application at Discord comes from `LATCH_DISCORD_APP_ID` when the app is built (`tools\env.ps1` reads it from `.tooling\discord-app-id.txt`), as Discord's terms keep it out of public source code. Without it "Connect Discord" is shown
+      switched off with the reason, and the provider refuses before it looks at anything else, so nothing in the app can start the sign-in; webhook links, drag and copy work as always.
+      `tools\installer.ps1` builds without the ID and packs no file that contains it; every other build on a PC with the file has it. Tests: `LATCH_SHARE_URL` replaces Discord's address, on `http://127.0.0.1:<port>/` only, and `LATCH_SHARE_SIGNIN` names a file that gets the address of the sign-in instead of the browser.
   - *Files in use:* a file is "in use" when Windows refuses DELETE access with full sharing. FFmpeg's writer does not
     share deletion, so a recording in progress cannot be deleted, and the engine needs no extra status field.
   - *Settings (rebuilt 2026-12-24, `settings.slint`, `settings.rs`):* pages Capture, Games, Audio, Shortcuts, Storage, Appearance and General in groups; cards with name and

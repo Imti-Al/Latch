@@ -6,6 +6,7 @@
 
 mod clipboard;
 mod details;
+mod drag;
 mod editor;
 mod folders;
 mod gallery;
@@ -25,7 +26,8 @@ mod programs;
 mod projects;
 mod selection;
 mod settings;
-mod share;
+mod share_page;
+mod sharing;
 mod shrink;
 mod speaker;
 mod tonemap;
@@ -346,7 +348,7 @@ fn main() -> Result<(), slint::PlatformError> {
     settings::show_appearance(&ui, stored_config().appearance);
     gallery::connect(&ui);
     editor::connect(&ui);
-    share::connect(&ui);
+    share_page::connect(&ui);
     settings::connect(&ui);
     update_page::connect(&ui);
     ui.on_start_capture({

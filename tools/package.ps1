@@ -1,4 +1,5 @@
-# Release build into dist\Latch: a folder that runs on its own (engine, UIs, hook DLL, FFmpeg DLLs).
+# Release build into dist\Latch: a folder that runs on its own (engine, UIs, hook DLL, FFmpeg DLLs). For this PC only: it
+# has the ID of the application at Discord if there is one (tools\env.ps1). For others: tools\installer.ps1.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root

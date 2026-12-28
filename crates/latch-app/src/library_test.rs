@@ -1,6 +1,7 @@
 //! The library and the player without a window, for what scripts cannot do from outside: clicks and the
 //! wheel with Ctrl or Shift held, and a pointer that rests on something.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use slint::{
     Rgb8Pixel, SharedString,
 };
 
-use crate::{App, Editor, Library, editor, gallery, trim};
+use crate::{App, Editor, Library, drag, editor, gallery, trim};
 
 type Task = Box<dyn FnOnce() + Send>;
 
@@ -133,6 +134,21 @@ impl Page {
         (0..3).for_each(|_| drop(self.turn()));
     }
 
+    /// Presses there, moves by so much and lets go.
+    fn drag(&self, position: LogicalPosition, right: f32) {
+        let button = PointerEventButton::Left;
+        self.send(WindowEvent::PointerMoved { position });
+        self.send(WindowEvent::PointerPressed { position, button });
+        for part in 1..=4 {
+            let x = position.x + right * part as f32 / 4.0;
+            let position = LogicalPosition::new(x, position.y);
+            self.send(WindowEvent::PointerMoved { position });
+        }
+        let position = LogicalPosition::new(position.x + right, position.y);
+        self.send(WindowEvent::PointerReleased { position, button });
+        (0..3).for_each(|_| drop(self.turn()));
+    }
+
     fn wheel(&self, position: LogicalPosition, up: bool, held: Option<Key>) {
         let text = held.map(SharedString::from);
         if let Some(text) = text.clone() {
@@ -230,7 +246,74 @@ fn select_and_hover() {
     page.send(WindowEvent::PointerExited);
     page.until("it ends", |view| view.get_preview() == -1);
 
+    drag_out(&page);
     use_the_wheel_in_the_player(&page);
+}
+
+fn drag_out(page: &Page) {
+    let (ui, view) = (&page.ui, page.ui.global::<Library>());
+    let nothing = |what: &str| {
+        assert_eq!((drag::asked(), ui.get_page()), (None, 0), "{what}");
+    };
+    // A chat could not play it.
+    page.drag(page.place(0), 20.0);
+    nothing("a recording stays");
+    assert!(ui.get_notice().contains("MP4"));
+
+    // Only for dragging: they need no content.
+    let folder = PathBuf::from(std::env::var_os("APPDATA").unwrap()).join(r"out\game");
+    for name in ["a", "b"] {
+        let old = format!("game_2025-01-01_03-04-05_{name}.mp4");
+        std::fs::write(folder.join(old), "x").unwrap();
+    }
+    gallery::refresh(&ui.as_weak());
+    page.until("they appear", |view| view.get_files().row_count() == 5);
+    view.set_query("2025".into());
+    view.invoke_search("2025".into());
+    page.until("the MP4s are left", |view| {
+        view.get_files().row_count() == 2
+    });
+    page.drag(page.place(0), 20.0);
+    let files = drag::asked().expect("a drag begins");
+    assert!(files.len() == 1 && files[0].extension().unwrap() == "mp4");
+    assert_eq!(
+        (ui.get_page(), page.selected()),
+        (0, vec![false; 2]),
+        "it is no click"
+    );
+    page.click(page.place(0), Some(Key::Control));
+    page.click(page.place(1), Some(Key::Control));
+    page.drag(page.place(1), -20.0);
+    assert_eq!(
+        drag::asked().map(|files| files.len()),
+        Some(2),
+        "all that is selected"
+    );
+    assert_eq!(page.selected(), [true; 2]);
+    page.drag(page.place(0), 3.0);
+    nothing("a click with an unsteady hand is no drag");
+    assert_ne!(page.selected(), [true; 2], "but a click");
+    let (position, button) = (page.place(0), PointerEventButton::Right);
+    page.send(WindowEvent::PointerPressed { position, button });
+    let position = LogicalPosition::new(position.x + 30.0, position.y);
+    page.send(WindowEvent::PointerMoved { position });
+    nothing("only the left button drags");
+    page.send(WindowEvent::PointerReleased { position, button });
+    page.send(WindowEvent::KeyPressed {
+        text: Key::Escape.into(),
+    });
+    page.send(WindowEvent::KeyReleased {
+        text: Key::Escape.into(),
+    });
+    (0..3).for_each(|_| drop(page.turn()));
+    view.invoke_clear_search();
+    for name in ["a", "b"] {
+        std::fs::remove_file(folder.join(format!("game_2025-01-01_03-04-05_{name}.mp4"))).unwrap();
+    }
+    gallery::refresh(&ui.as_weak());
+    page.until("the recordings are left", |view| {
+        view.get_files().row_count() == 3
+    });
 }
 
 fn use_the_wheel_in_the_player(page: &Page) {

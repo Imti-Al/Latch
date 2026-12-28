@@ -118,6 +118,8 @@ component DetailsPanel inherits ScrollView {
             spacing: 6px;
             Button { text: "Favourite"; accessible-label: Editor.favourite ? "Remove from favourites" : "Favourite"; icon: Icons.star; icon-colour: Editor.favourite ? Theme.favourite : Theme.text; clicked => { Editor.act("favourite"); } }
             Button { text: "Rename"; hint: "Rename (F2)"; icon: Icons.rename; clicked => { Editor.act("rename"); } }
+            Button { text: "Share"; icon: Icons.share; clicked => { Editor.act("share"); } }
+            Button { text: "Copy"; icon: Icons.copy; clicked => { Editor.act("copy"); } }
             Button { text: "Show in folder"; icon: Icons.folder; clicked => { Editor.act("reveal"); } }
             Button { text: "Open in default app"; icon: Icons.play; clicked => { Editor.act("open"); } }
             Button { text: "Delete"; hint: "Move to the Recycle Bin"; icon: Icons.delete; clicked => { Editor.act("delete"); } }
@@ -188,7 +190,15 @@ export component PlayerPage inherits Rectangle {
             mouse-cursor: Editor.full && !Editor.awake ? none : pointer;
             changed mouse-x => { root.wake(); }
             changed mouse-y => { root.wake(); }
-            clicked => { root.release-focus(); Editor.toggle(); }
+            property <bool> dragging;
+            pointer-event(event) => { if (event.kind == PointerEventKind.down) { self.dragging = false; } }
+            moved => {
+                if (self.pressed && !self.dragging && !Editor.full && (abs(self.mouse-x - self.pressed-x) > 4px || abs(self.mouse-y - self.pressed-y) > 4px)) {
+                    self.dragging = true;
+                    Editor.act("drag");
+                }
+            }
+            clicked => { if (!self.dragging) { root.release-focus(); Editor.toggle(); } }
             scroll-event(event) => {
                 if (event.delta-y == 0) { return reject; }
                 Editor.set-volume(Editor.volume + (event.delta-y > 0 ? 0.05 : -0.05));

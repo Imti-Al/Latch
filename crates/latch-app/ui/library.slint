@@ -21,9 +21,6 @@ export struct LibraryRow { heading: string, count: string, first: int, files: in
 export struct FolderEntry { name: string, count: string, fresh: bool, picture: image }
 export struct InfoRow { name: string, value: string }
 
-/// A friend, group or channel to share with; `direct` gets the files, else its chat is opened to paste them.
-export struct ShareRow { name: string, direct: bool }
-
 export global Library {
     /// All videos, Captures, Edits, Favourites, Screenshots, Projects.
     in property <[FolderEntry]> folders;
@@ -121,19 +118,6 @@ export global Library {
     in property <string> export-title;
     callback rename(string);
     callback export-files(string);
-    in property <string> share-title;
-    /// A file that goes as it is has more than Discord takes.
-    in property <string> share-warning;
-    /// A recording is among them, so the size limit applies.
-    in property <bool> share-converts;
-    in-out property <string> share-limit;
-    in property <[ShareRow]> share-rows;
-    in-out property <bool> share-adding;
-    /// The row, or -1 to only copy, and the size limit as typed.
-    callback share(int, string);
-    /// Name and Discord link.
-    callback add-contact(string, string);
-    callback remove-contact(int);
     callback clear-search;
     callback show-all;
     callback select-filter(int);
@@ -150,7 +134,7 @@ export global Library {
     /// The menu of this file opens; `act` with -1 means it from then on, or all selected files if it is one of several.
     callback menu-for(int);
     in property <int> menu-count;
-    /// "open", "edit", "export", "share", "favourite", "reveal", "rename", "info", "origin" or "delete"; of a game "open",
+    /// "open", "edit", "export", "share", "copy", "favourite", "reveal", "rename", "info", "origin" or "delete"; of a game "open",
     /// "settings", "picture" or "newest"; of a project "edit", "rename" or "delete". The file -2 stands for the selected ones.
     callback act(int, string);
     /// The menu, dialog or player was opened with the keyboard, which goes back to the file afterwards.
@@ -323,8 +307,6 @@ export component LibraryPage inherits Rectangle {
     in property <bool> saving;
     in property <float> progress;
     callback cancel-saving;
-    /// It goes to Discord instead.
-    in property <bool> sending;
     /// The main sidebar takes this when it is opened. The previews keep their size then.
     in property <length> spare;
     property <length> inner: self.width - 2 * Theme.pad;
@@ -418,6 +400,7 @@ export component LibraryPage inherits Rectangle {
         if (Library.projects-page && event.text != Key.Delete) { return reject; }
         if (event.text == "x" || event.text == "X") { root.act-by-key(index, "export"); return accept; }
         if (event.text == "s" || event.text == "S") { root.act-by-key(index, "share"); return accept; }
+        if (event.text == "c" || event.text == "C") { Library.act(index, "copy"); return accept; }
         if (event.text == "f" || event.text == "F") { Library.act(index, "favourite"); return accept; }
         if (event.text == Key.Delete) { root.act-by-key(index, "delete"); return accept; }
         return reject;
@@ -596,6 +579,8 @@ export component LibraryPage inherits Rectangle {
                             fresh: file.fresh;
                             // The folder already says so.
                             favourite: file.favourite && Library.folder != 3;
+                            draggable: Library.files-page;
+                            dragged => { Library.act(index, "drag"); }
                             clicked => { root.click(index, self.focused, self.ctrl, self.shift); }
                             context(x, y) => { root.open-menu(index, self.absolute-position.x + x, self.absolute-position.y + y); }
                             key(event) => {
@@ -616,6 +601,8 @@ export component LibraryPage inherits Rectangle {
                             border-width: 1px;
                             border-color: file.selected ? Theme.accent : self.hover ? Theme.line : transparent;
                             background: file.selected ? Theme.soft : self.hover ? Theme.surface : transparent;
+                            draggable: Library.files-page;
+                            dragged => { Library.act(index, "drag"); }
                             clicked => { root.click(index, self.focused, self.ctrl, self.shift); }
                             context(x, y) => { root.open-menu(index, self.absolute-position.x + x, self.absolute-position.y + y); }
                             key(event) => {
@@ -658,6 +645,8 @@ export component LibraryPage inherits Rectangle {
                             border-width: file.selected ? 1px : 0px;
                             border-color: Theme.accent;
                             background: file.selected ? Theme.soft : self.hover ? Theme.surface : transparent;
+                            draggable: Library.files-page;
+                            dragged => { Library.act(index, "drag"); }
                             clicked => { root.click(index, self.focused, self.ctrl, self.shift); }
                             context(x, y) => { root.open-menu(index, self.absolute-position.x + x, self.absolute-position.y + y); }
                             key(event) => {
@@ -710,7 +699,7 @@ export component LibraryPage inherits Rectangle {
             padding-right: Theme.pad;
             padding-bottom: 10px;
             spacing: 10px;
-            Text { text: root.sending ? "Sending" : "Saving"; color: Theme.text; font-size: Theme.font; vertical-alignment: center; }
+            Text { text: "Saving"; color: Theme.text; font-size: Theme.font; vertical-alignment: center; }
             VerticalLayout {
                 alignment: center;
                 horizontal-stretch: 1;
@@ -760,12 +749,14 @@ export component LibraryPage inherits Rectangle {
         { text: "Favourite", icon: Icons.star, keys: "F" },
         { text: "Export...", icon: Icons.save, keys: "X" },
         { text: "Share...", icon: Icons.share, keys: "S" },
+        { text: "Copy", icon: Icons.copy, keys: "C" },
         { text: "Delete", icon: Icons.delete, keys: "Del", line: true },
     ] : root.menu-file.busy ? [
         { text: "Show in folder", icon: Icons.folder },
     ] : root.menu-file.screenshot ? [
         { text: "Open", icon: Icons.play, keys: "Enter" },
         { text: "Share...", icon: Icons.share, keys: "S" },
+        { text: "Copy", icon: Icons.copy, keys: "C" },
         { text: root.menu-file.favourite ? "Remove from favourites" : "Favourite", icon: Icons.star, keys: "F", line: true },
         { text: "Rename", icon: Icons.rename, keys: "F2" },
         { text: "Show in folder", icon: Icons.folder },
@@ -776,6 +767,7 @@ export component LibraryPage inherits Rectangle {
         { text: "Edit", icon: Icons.edits, keys: "E" },
         { text: "Export...", icon: Icons.save, keys: "X" },
         { text: "Share...", icon: Icons.share, keys: "S" },
+        { text: "Copy", icon: Icons.copy, keys: "C" },
         { text: "Open the recording", icon: Icons.capture },
         { text: root.menu-file.favourite ? "Remove from favourites" : "Favourite", icon: Icons.star, keys: "F", line: true },
         { text: "Rename", icon: Icons.rename, keys: "F2" },
@@ -787,6 +779,7 @@ export component LibraryPage inherits Rectangle {
         { text: "Edit", icon: Icons.edits, keys: "E" },
         { text: "Export...", icon: Icons.save, keys: "X" },
         { text: "Share...", icon: Icons.share, keys: "S" },
+        { text: "Copy", icon: Icons.copy, keys: "C" },
         { text: root.menu-file.favourite ? "Remove from favourites" : "Favourite", icon: Icons.star, keys: "F", line: true },
         { text: "Rename", icon: Icons.rename, keys: "F2" },
         { text: "Show in folder", icon: Icons.folder },
@@ -799,13 +792,14 @@ export component LibraryPage inherits Rectangle {
         picked(index) => {
             root.lost-focus();
             // A question gives it back itself.
-            Library.returning = Library.by-key && (root.entries[index].icon == Icons.star || root.entries[index].icon == Icons.folder
+            Library.returning = Library.by-key && (root.entries[index].icon == Icons.star || root.entries[index].icon == Icons.folder || root.entries[index].icon == Icons.copy
                 || root.entries[index].icon == Icons.loop || root.entries[index].icon == Icons.screenshot);
             if (Library.returning) { Library.by-key = false; }
             Library.act(-1, root.entries[index].icon == Icons.play ? "open"
                 : root.entries[index].icon == Icons.edits ? "edit"
                 : root.entries[index].icon == Icons.save ? "export"
                 : root.entries[index].icon == Icons.share ? "share"
+                : root.entries[index].icon == Icons.copy ? "copy"
                 : root.entries[index].icon == Icons.star ? "favourite"
                 : root.entries[index].icon == Icons.folder ? "reveal"
                 : root.entries[index].icon == Icons.rename ? "rename"

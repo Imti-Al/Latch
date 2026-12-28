@@ -8,7 +8,7 @@ use latch_shared::stored_config;
 use slint::{ComponentHandle, Weak};
 
 use crate::update::{self, Installer, Release};
-use crate::{App, Editor, Settings, library, settings};
+use crate::{App, Editor, Settings, library, settings, share_page};
 
 /// `Settings.update-state`
 const IDLE: i32 = 0;
@@ -151,6 +151,9 @@ pub fn warning(recording: bool, capturing: bool) -> &'static str {
 pub fn install(ui: &App) {
     if ui.global::<Editor>().get_saving() {
         return ui.set_notice(SAVING.into());
+    }
+    if share_page::sending() {
+        return ui.set_notice("Wait until the upload is finished.".into());
     }
     let Some(installer) = STATE.with_borrow_mut(|state| state.installer.take()) else {
         return;
