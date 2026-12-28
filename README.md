@@ -22,10 +22,12 @@ When there's a new version, Latch tells you in the app and can install it for yo
 - **Formats:** H.264, HEVC or AV1, encoded on the graphics card, with optional HDR files.
 - **Separate audio tracks** for the game and the microphone, with push to talk.
 - **Library and editor:** cut a recording into parts, set sound levels, and export an MP4 to a size limit such as 10 MB.
+- **Sharing:** copy clips to paste into any chat, or send them to Discord.
+- **Source switch:** go from the game to your display or another window and back, in the same recording.
 - **Per-game settings, automatic capture and screenshots.**
 - **Tray popup, in-game sidebar and notifications**, all optional.
 
-No account and no telemetry.
+No account and no telemetry. Clips are only sent anywhere when you share them.
 
 ## Requirements
 
