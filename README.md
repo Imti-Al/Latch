@@ -29,6 +29,27 @@ When there's a new version, Latch tells you in the app and can install it for yo
 
 No account and no telemetry. Clips are only sent anywhere when you share them.
 
+## Performance
+
+How much each recorder slowed the game down, compared with no recorder running:
+
+| Recorder | Average FPS | 1% lows | CPU use (of one core) |
+|---|---|---|---|
+| Latch | -3.1% | -2.8% | 12% |
+| OBS 33.0.1 | -4.7% | -2.9% | 20% |
+| ShadowPlay* | -4.5% | -2.3% | not measured |
+
+The FPS differences are within normal variation between runs, so in practice all three cost about the same.
+
+- **PC:** Ryzen 7 5700X3D, RTX 5080, 32 GB RAM, Windows 11 Pro
+- **Test:** Valheim (D3D11) at about 100 FPS, capturing 4K at 60 FPS in H.264 at 20 Mbps with a 2-minute replay buffer. Three
+  45-second runs each, on 26 December 2026. One freak stutter in a run without a recorder was left out.
+
+\* Tested in a separate session, because it needs the NVIDIA overlay. It's compared with that session's own runs with only the
+overlay on.
+
+It's one game on one PC, so your results will vary.
+
 ## Requirements
 
 - 64-bit Windows 10 or 11
