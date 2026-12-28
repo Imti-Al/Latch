@@ -6,14 +6,16 @@
 
 use std::cell::RefCell;
 use std::os::windows::process::CommandExt;
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use latch_shared::{
-    CaptureSources, CaptureTarget, ControlCommand, ControlRequest, EngineEvent, EngineStatus,
-    Topic, request, stored_config, subscribe,
+    CaptureSources, CaptureTarget, ControlCommand, ControlRequest, EngineConfig, EngineEvent,
+    EngineStatus, Topic, fetch_config, overrides_note, request, stored_config, subscribe,
+    switch_view,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
@@ -23,17 +25,17 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_MOUSE, SendInput};
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, FindWindowW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, SW_HIDE, SW_SHOWNA,
-    SWP_NOSIZE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    WINEVENT_OUTOFCONTEXT, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WindowFromPoint,
+    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, SW_HIDE, SW_SHOWNA, SW_SHOWNORMAL, SWP_NOSIZE,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINEVENT_OUTOFCONTEXT,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
-use windows::core::w;
+use windows::core::{HSTRING, PCWSTR, w};
 
 slint::include_modules!();
 
@@ -74,12 +76,52 @@ fn state_labels(s: &EngineStatus) -> (String, String, String) {
     (program.into(), detail, extra)
 }
 
-/// What the pickers offer, rebuilt from the engine's answer. Index = position in the picker.
+/// What the engine said that the window does not hold itself. `windows` is what the picker offers,
+/// rebuilt from the engine's answer: index = position in the picker.
 #[derive(Default)]
 struct Choices {
     windows: Vec<String>,
     /// None until the engine has listed them.
     sources: Option<CaptureSources>,
+    /// For the note about the captured program's own settings. None until fetched.
+    config: Option<EngineConfig>,
+    /// Full path of the last file saved.
+    last_saved: Option<String>,
+}
+
+/// What Explorer is asked for, to show a saved file: the file selected, or its folder when the file
+/// is gone.
+fn explorer_target(path: &Path) -> Result<(String, Option<String>), &'static str> {
+    // explorer.exe does not take forward slashes, and Windows file names cannot contain quotes.
+    let text = |path: &Path| path.display().to_string().replace('/', "\\");
+    if path.exists() {
+        let select = format!("/select,\"{}\"", text(path));
+        return Ok(("explorer.exe".into(), Some(select)));
+    }
+    let folder = path.parent().filter(|folder| folder.is_dir());
+    Ok((text(folder.ok_or("The file is no longer there.")?), None))
+}
+
+fn show_in_folder(path: &Path) -> Result<(), &'static str> {
+    let (target, arguments) = explorer_target(path)?;
+    let arguments = arguments.map(HSTRING::from);
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &HSTRING::from(target),
+            arguments
+                .as_ref()
+                .map_or(PCWSTR::null(), |text| PCWSTR(text.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute reports failures as values up to 32.
+    if result.0 as usize <= 32 {
+        return Err("Windows could not open the folder.");
+    }
+    Ok(())
 }
 
 /// The target a chip stands for. None for the chip that is already selected, which keeps the window
@@ -135,6 +177,14 @@ fn show(
         ui.set_headline("Latch is not running".into());
         ui.set_detail("Nothing is captured".into());
         ui.set_extra("Start the engine to record or save replays.".into());
+        ui.set_last_saved("".into());
+        ui.set_override_note("".into());
+        ui.set_switch_action("".into());
+        ui.set_switch_note("".into());
+        if let Ok(mut choices) = choices.lock() {
+            choices.config = None;
+            choices.last_saved = None;
+        }
         return;
     };
     // What was said while there was no engine, such as that it did not answer, is over.
@@ -153,6 +203,10 @@ fn show(
     ui.set_detail(detail.into());
     ui.set_extra(extra.into());
     ui.set_problem(s.last_error.clone().unwrap_or_default().into());
+    let switch = switch_view(&s);
+    ui.set_switch_action(switch.as_ref().map_or("", |v| v.action).into());
+    ui.set_switch_second(switch.as_ref().is_some_and(|v| v.second));
+    ui.set_switch_note(switch.map(|v| v.note).unwrap_or_default().into());
 
     let Ok(mut choices) = choices.lock() else {
         return;
@@ -160,6 +214,16 @@ fn show(
     if let Some(sources) = sources {
         choices.sources = Some(sources);
     }
+    let note = choices
+        .config
+        .as_ref()
+        .map(|config| overrides_note(config, &s))
+        .unwrap_or_default();
+    ui.set_override_note(note.into());
+    let name = s.last_saved.as_deref().map(Path::new);
+    let name = name.and_then(Path::file_name).unwrap_or_default();
+    ui.set_last_saved(name.to_string_lossy().as_ref().into());
+    choices.last_saved = s.last_saved.clone();
     let listed = choices.sources.is_some();
     let sources = choices.sources.clone().unwrap_or_default();
     let (mode, labels, index, note, warn) = match &s.capture_target {
@@ -241,7 +305,7 @@ fn show(
     let note = if s.capturing && !warn {
         format!(
             "Applies the next time capture is armed. Now capturing {}.",
-            s.executable.as_deref().unwrap_or("?")
+            s.captured().unwrap_or("?")
         )
     } else {
         note
@@ -312,22 +376,21 @@ unsafe extern "system" fn on_foreground(
     }
 }
 
-/// Windows only lets the foreground app hand out focus; borrowing its input queue is the
-/// sanctioned way to take it when the engine's grant did not arrive in time.
+/// Brings the popup to the front; `take_focus` of the sidebar says why no input queue is attached.
 fn take_focus(window: HWND) -> bool {
     unsafe {
-        let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
-        let this_thread = GetCurrentThreadId();
-        let _ = AttachThreadInput(this_thread, foreground_thread, true);
-        let _ = SetForegroundWindow(window);
-        let _ = AttachThreadInput(this_thread, foreground_thread, false);
-        let focused = GetForegroundWindow() == window;
+        let mut focused = SetForegroundWindow(window).as_bool() && GetForegroundWindow() == window;
+        if !focused {
+            // Windows lets the sender of the last input take the front; this one moves nothing.
+            let nothing = INPUT {
+                r#type: INPUT_MOUSE,
+                ..Default::default()
+            };
+            SendInput(&[nothing], size_of::<INPUT>() as i32);
+            let _ = SetForegroundWindow(window);
+            focused = GetForegroundWindow() == window;
+        }
         if focused {
-            // Detaching leaves this thread with no active or focus window even though the popup
-            // is in front (seen from the overflow flyout): keys, Esc included, then went nowhere
-            // until the popup was clicked. Claim both on our own thread.
-            let _ = SetActiveWindow(window);
-            let _ = SetFocus(Some(window));
             WAS_ACTIVE.store(true, Ordering::Relaxed);
         }
         focused
@@ -496,6 +559,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let value = |i: usize| args.get(at + i)?.parse::<i32>().ok();
         Some((value(1)?, value(2)?, value(3)?, value(4)?))
     });
+    // Shown without focus: it would come and go while the window is placed.
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attributes| attributes.with_active(false))
+        .select()?;
     let ui = Popup::new()?;
     let oled = stored_config().appearance.theme == latch_shared::Theme::Oled;
     ui.global::<Theme>().set_oled(oled);
@@ -550,6 +617,13 @@ fn main() -> Result<(), slint::PlatformError> {
             );
         }
     });
+    ui.on_switch_source({
+        let weak = weak.clone();
+        move || {
+            let second = weak.upgrade().is_some_and(|ui| ui.get_switch_second());
+            send(&weak, ControlCommand::SwitchSource { second });
+        }
+    });
     ui.on_toggle_autostart({
         let weak = weak.clone();
         move || {
@@ -599,6 +673,22 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Some(target) = target {
                 send(&weak, ControlCommand::SetCaptureTarget { target });
             }
+        }
+    });
+    ui.on_show_saved({
+        let weak = weak.clone();
+        let choices = choices.clone();
+        move || {
+            let path = choices.lock().ok().and_then(|c| c.last_saved.clone());
+            let (Some(ui), Some(path)) = (weak.upgrade(), path) else {
+                return;
+            };
+            ui.set_notice(
+                show_in_folder(Path::new(&path))
+                    .err()
+                    .unwrap_or_default()
+                    .into(),
+            );
         }
     });
     ui.on_open_app(|| {
@@ -714,6 +804,8 @@ fn main() -> Result<(), slint::PlatformError> {
             // Window/monitor enumeration is asked once per connection, not part of the event stream,
             // and on a thread of its own: the control pipe can be busy while the status is known.
             let mut asked = false;
+            // The settings are asked the same way, again when another program is captured.
+            let mut config_for = None::<Option<String>>;
             for event in subscribe(vec![Topic::Status]) {
                 let Ok(event) = event else { break };
                 let EngineEvent::Status { status } = event.event else {
@@ -722,12 +814,34 @@ fn main() -> Result<(), slint::PlatformError> {
                 if let Ok(mut latest) = event_latest.lock() {
                     *latest = Some((status.clone(), Instant::now()));
                 }
+                let program = status.executable.clone();
                 let choices = event_choices.clone();
                 if event_weak
                     .upgrade_in_event_loop(move |ui| show(&ui, Some(status), None, &choices))
                     .is_err()
                 {
                     return;
+                }
+                if config_for.as_ref() != Some(&program) {
+                    config_for = Some(program);
+                    let weak = event_weak.clone();
+                    let choices = event_choices.clone();
+                    let latest = event_latest.clone();
+                    std::thread::spawn(move || {
+                        let Ok(config) = fetch_config() else {
+                            return;
+                        };
+                        let _ = weak.upgrade_in_event_loop(move |ui| {
+                            // Nothing is kept for an engine that is gone by now.
+                            let Some(status) = current(&latest) else {
+                                return;
+                            };
+                            if let Ok(mut choices) = choices.lock() {
+                                choices.config = Some(config);
+                            }
+                            show(&ui, Some(status), None, &choices);
+                        });
+                    });
                 }
                 if !std::mem::replace(&mut asked, true) {
                     let weak = event_weak.clone();

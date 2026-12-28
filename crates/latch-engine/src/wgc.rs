@@ -104,7 +104,6 @@ impl WgcSource {
                 size.Width, size.Height
             ));
         }
-        // shortcut: the pool keeps its initial size; recreate it on item resize when needed.
         let pool =
             Direct3D11CaptureFramePool::CreateFreeThreaded(&direct3d, pixel_format(hdr), 2, size)
                 .map_err(|error| error.to_string())?;
@@ -140,10 +139,9 @@ impl WgcSource {
         &mut self,
         on_frame: impl FnMut(&ID3D11Texture2D, u32, u32, i64) + Send + 'static,
     ) -> Result<(), String> {
-        // WinRT handlers are Fn; FrameArrived callbacks are serialized anyway.
-        let on_frame = std::sync::Mutex::new(on_frame);
-        let (size, hdr) = (self.size, self.hdr.clone());
-        let pool_hdr = AtomicBool::new(hdr.load(Ordering::Acquire));
+        let hdr = self.hdr.clone();
+        // WinRT handlers are Fn; FrameArrived callbacks are serialized anyway. With the pool's size and format.
+        let state = std::sync::Mutex::new((on_frame, self.size, hdr.load(Ordering::Acquire)));
         let handler =
             TypedEventHandler::<Direct3D11CaptureFramePool, IInspectable>::new(move |pool, _| {
                 let Some(pool) = pool.as_ref() else {
@@ -156,20 +154,30 @@ impl WgcSource {
                 crate::stats::mark("1_wgc_arrived", timestamp);
                 let mut description = D3D11_TEXTURE2D_DESC::default();
                 unsafe { texture.GetDesc(&mut description) };
-                if let Ok(mut on_frame) = on_frame.lock() {
-                    let began = std::time::Instant::now();
-                    on_frame(&texture, description.Width, description.Height, timestamp);
-                    crate::stats::mark("callback_cost", began.elapsed().as_nanos() as i64 / 100);
-                }
+                let content = frame.ContentSize()?;
+                let Ok(mut state) = state.lock() else {
+                    return Ok(());
+                };
+                let (on_frame, size, pool_hdr) = &mut *state;
+                let began = std::time::Instant::now();
+                on_frame(&texture, description.Width, description.Height, timestamp);
+                crate::stats::mark("callback_cost", began.elapsed().as_nanos() as i64 / 100);
                 frame.Close()?;
-                // Here, not in `set_hdr`: never while another thread takes a frame from the pool.
+                // Here, not in `set_hdr`: never while another thread takes a frame from the pool. The size
+                // follows a resized window with the next frame; a minimised one may report nothing.
                 let hdr = hdr.load(Ordering::Acquire);
-                if pool_hdr.swap(hdr, Ordering::Relaxed) != hdr
-                    && let Err(error) = unsafe { texture.GetDevice() }
+                let resized = content != *size && content.Width > 0 && content.Height > 0;
+                if resized || *pool_hdr != hdr {
+                    *pool_hdr = hdr;
+                    if resized {
+                        *size = content;
+                    }
+                    if let Err(error) = unsafe { texture.GetDevice() }
                         .and_then(|device| winrt_device(&device))
-                        .and_then(|device| pool.Recreate(&device, pixel_format(hdr), 2, size))
-                {
-                    eprintln!("WGC did not follow the HDR change: {error}");
+                        .and_then(|device| pool.Recreate(&device, pixel_format(hdr), 2, *size))
+                    {
+                        eprintln!("WGC did not follow a change of size or HDR: {error}");
+                    }
                 }
                 Ok(())
             });

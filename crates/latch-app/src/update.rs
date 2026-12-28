@@ -6,7 +6,7 @@
 //! shortcut: a release is protected by HTTPS and the SHA-256 that GitHub reports, not by a signature of its
 //! own, sign the installer when there is a certificate.
 
-use std::ffi::{OsString, c_void};
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
@@ -14,13 +14,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use serde::Deserialize;
-use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{
     BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash,
     BCryptFinishHash, BCryptHashData,
 };
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
-use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::http::{Address, Failure, Request};
 
 /// A release that is newer than this program.
 #[derive(Clone, Debug, PartialEq)]
@@ -224,12 +224,19 @@ fn installer_name(version: &str) -> String {
 }
 
 fn check_at(source: &Source, own: &str) -> Result<Option<Release>, String> {
-    let request = Request::get(&source.list)?;
+    let request = Request::get(&source.list).map_err(said)?;
     match request.status {
-        200 => newest(&request.text()?, source, own),
+        200 => newest(&request.text(LIST_LIMIT).map_err(said)?, source, own),
         // There is nothing to offer yet.
         404 => Ok(None),
         status => Err(refusal(status)),
+    }
+}
+
+fn said(failure: Failure) -> String {
+    match failure {
+        Failure::Unreadable => UNREADABLE.into(),
+        _ => NO_ANSWER.into(),
     }
 }
 
@@ -321,7 +328,7 @@ fn fetch(
     release: &Release,
     mut progress: impl FnMut(u64) -> bool,
 ) -> Result<(), String> {
-    let request = Request::get(&release.url)?;
+    let request = Request::get(&release.url).map_err(said)?;
     if request.status != 200 {
         return Err(refusal(request.status));
     }
@@ -387,153 +394,6 @@ fn sha256(data: &mut impl Read) -> std::io::Result<String> {
         BCryptFinishHash(hash.0, &mut digest, 0).ok()?;
     }
     Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
-}
-
-/// `https://host/path`, or `http://127.0.0.1:port/path` for tests.
-#[derive(Debug, PartialEq)]
-struct Address<'a> {
-    secure: bool,
-    host: &'a str,
-    port: u16,
-    path: &'a str,
-}
-
-impl<'a> Address<'a> {
-    fn parse(url: &'a str) -> Option<Self> {
-        if !url.bytes().all(|c| c.is_ascii_graphic() && c != b'\\') {
-            return None;
-        }
-        let (secure, rest) = match url.strip_prefix("https://") {
-            Some(rest) => (true, rest),
-            None => (false, url.strip_prefix("http://127.0.0.1:")?),
-        };
-        let (front, path) = rest.split_at(rest.find('/')?);
-        let (host, port) = match secure {
-            true => (front, 443),
-            false => ("127.0.0.1", u16::try_from(number(front)?).ok()?),
-        };
-        let valid = |c: u8| c.is_ascii_alphanumeric() || b"-.".contains(&c);
-        (port != 0 && !host.is_empty() && host.bytes().all(valid)).then_some(Self {
-            secure,
-            host,
-            port,
-            path,
-        })
-    }
-}
-
-struct Handle(*mut c_void);
-
-impl Handle {
-    fn new(handle: *mut c_void) -> Result<Self, String> {
-        match handle.is_null() {
-            true => Err(NO_ANSWER.into()),
-            false => Ok(Self(handle)),
-        }
-    }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = unsafe { WinHttpCloseHandle(self.0) };
-    }
-}
-
-/// A request whose answer has begun. The fields close in this order.
-struct Request {
-    request: Handle,
-    _connection: Handle,
-    _session: Handle,
-    status: u32,
-}
-
-impl Request {
-    fn get(url: &str) -> Result<Self, String> {
-        let address = Address::parse(url).ok_or(UNREADABLE)?;
-        let (proxy, flags, redirects) = match address.secure {
-            true => (
-                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-                WINHTTP_FLAG_SECURE,
-                WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP,
-            ),
-            false => (
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
-                WINHTTP_OPEN_REQUEST_FLAGS(0),
-                WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
-            ),
-        };
-        let none = PCWSTR::null();
-        unsafe {
-            let session = Handle::new(WinHttpOpen(w!("Latch"), proxy, none, none, 0))?;
-            WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000).map_err(|_| NO_ANSWER)?;
-            let host = HSTRING::from(address.host);
-            let connection = Handle::new(WinHttpConnect(session.0, &host, address.port, 0))?;
-            let request = Handle::new(WinHttpOpenRequest(
-                connection.0,
-                w!("GET"),
-                &HSTRING::from(address.path),
-                none,
-                none,
-                std::ptr::null(),
-                flags,
-            ))?;
-            let mut status = 0u32;
-            let mut size = size_of::<u32>() as u32;
-            WinHttpSetOption(
-                Some(request.0),
-                WINHTTP_OPTION_REDIRECT_POLICY,
-                Some(&redirects.to_ne_bytes()),
-            )
-            .and_then(|()| WinHttpSendRequest(request.0, None, None, 0, 0, 0))
-            .and_then(|()| WinHttpReceiveResponse(request.0, std::ptr::null_mut()))
-            .and_then(|()| {
-                WinHttpQueryHeaders(
-                    request.0,
-                    WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-                    none,
-                    Some((&raw mut status).cast()),
-                    &mut size,
-                    std::ptr::null_mut(),
-                )
-            })
-            .map_err(|_| NO_ANSWER)?;
-            Ok(Self {
-                request,
-                _connection: connection,
-                _session: session,
-                status,
-            })
-        }
-    }
-
-    /// The next bytes of the answer, 0 at its end.
-    fn read(&self, buffer: &mut [u8]) -> Option<usize> {
-        let mut count = 0;
-        unsafe {
-            WinHttpReadData(
-                self.request.0,
-                buffer.as_mut_ptr().cast(),
-                buffer.len() as u32,
-                &mut count,
-            )
-        }
-        .ok()?;
-        Some(count as usize)
-    }
-
-    fn text(&self) -> Result<Vec<u8>, String> {
-        let mut text = Vec::new();
-        let mut buffer = vec![0; 64 * 1024];
-        loop {
-            match self.read(&mut buffer).ok_or(NO_ANSWER)? {
-                0 => return Ok(text),
-                count => text.extend_from_slice(&buffer[..count]),
-            }
-            if text.len() > LIST_LIMIT {
-                return Err(UNREADABLE.into());
-            }
-        }
-    }
 }
 
 #[cfg(test)]

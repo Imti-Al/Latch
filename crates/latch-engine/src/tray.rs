@@ -41,9 +41,12 @@ use windows::core::{HSTRING, PCWSTR, w};
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_REFRESH: u32 = WM_APP + 2;
 const WM_BALLOON: u32 = WM_APP + 3;
+const WM_POPUP: u32 = WM_APP + 5;
 const TIMER_POLL: usize = 1;
 const ICON_ID: u32 = 1;
 const POLL_MS: u32 = 2_000;
+/// While the source can change: the change happens without a request that would publish it.
+const SWITCH_POLL_MS: u32 = 1_000;
 
 const ID_SAVE: u32 = 1;
 const ID_REPLAY: u32 = 2;
@@ -274,6 +277,19 @@ fn copy_wide(target: &mut [u16], text: &str) {
     target[units.len()] = 0;
 }
 
+/// Only on a change: setting a timer again restarts its interval.
+unsafe fn pace_poll(window: HWND) {
+    static CURRENT: AtomicU32 = AtomicU32::new(POLL_MS);
+    let wanted = if current_status().can_switch_source {
+        SWITCH_POLL_MS
+    } else {
+        POLL_MS
+    };
+    if CURRENT.swap(wanted, Ordering::Relaxed) != wanted {
+        unsafe { SetTimer(Some(window), TIMER_POLL, wanted, None) };
+    }
+}
+
 fn current_status() -> EngineStatus {
     STATUS
         .lock()
@@ -340,7 +356,7 @@ fn headline(status: &EngineStatus) -> String {
     if !status.capturing {
         return format!("Latch: not capturing ({})", status.capture_target.label());
     }
-    let game = status.executable.as_deref().unwrap_or("game");
+    let game = status.captured().unwrap_or("game");
     let replay = if status.replay_enabled {
         format!("replay {} buffered", clock(status.retained_seconds))
     } else {
@@ -455,6 +471,24 @@ unsafe fn show_popup(window: HWND) {
     });
 }
 
+/// The shortcut's way to the popup: opens it as a click on the icon does, or closes the open one.
+/// The tray's thread does it, since that one received the keys and may hand out the focus.
+pub fn toggle_popup() {
+    post(WM_POPUP);
+}
+
+/// Asks the window with this title to close, if it belongs to our child `pid`.
+fn close_child(title: PCWSTR, pid: u32) -> bool {
+    unsafe {
+        let Ok(window) = FindWindowW(None, title) else {
+            return false;
+        };
+        let mut window_pid = 0;
+        GetWindowThreadProcessId(window, Some(&mut window_pid));
+        window_pid == pid && PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok()
+    }
+}
+
 static SIDEBAR_PID: AtomicU32 = AtomicU32::new(0);
 static SIDEBAR_TOGGLE: Mutex<()> = Mutex::new(());
 
@@ -466,15 +500,10 @@ pub fn toggle_sidebar() {
     };
     let pid = SIDEBAR_PID.load(Ordering::Relaxed);
     if pid != 0 {
+        if close_child(w!("Latch Sidebar"), pid) {
+            return;
+        }
         unsafe {
-            if let Ok(window) = FindWindowW(None, w!("Latch Sidebar")) {
-                let mut window_pid = 0;
-                GetWindowThreadProcessId(window, Some(&mut window_pid));
-                if window_pid == pid {
-                    let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    return;
-                }
-            }
             if let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) {
                 // A very fast second press can precede Slint's native window. Only our child is
                 // terminated; it has no state to save and cannot own capture.
@@ -719,8 +748,17 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_POPUP => {
+            match POPUP_PID.load(Ordering::Relaxed) {
+                0 => unsafe { show_popup(window) },
+                // Pressed before its window exists: it stays open.
+                pid => _ = close_child(w!("Latch Popup"), pid),
+            }
+            LRESULT(0)
+        }
         WM_REFRESH => {
             unsafe { refresh(window) };
+            unsafe { pace_poll(window) };
             LRESULT(0)
         }
         WM_BALLOON => {

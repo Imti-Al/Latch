@@ -15,11 +15,13 @@ use std::time::{Duration, Instant};
 
 use latch_shared::{
     Appearance, AudioDeviceInfo, AudioProfile, AudioTracks, CaptureSources, CaptureTarget,
-    ControlCommand, ControlRequest, DeviceView, EngineConfig, EngineEvent, EngineStatus, MeterFeed,
-    MeterLevel, MonitorInfo, NotificationGroup, NotificationPosition, SidebarMonitor, SidebarSide,
-    TargetView, Topic, captured_hotkey, clock, device_view, edit_config, fetch_audio_devices,
-    fetch_config, microphone_mode, request, saved_note, set_microphone_mode, set_mixed_tracks,
-    sidebar_monitor_view, source_level, stored_config, subscribe, target_view, update_video,
+    ControlCommand, ControlRequest, DeviceView, EngineConfig, EngineEvent, EngineStatus,
+    MIN_STORAGE_LIMIT_GB, MeterFeed, MeterLevel, MonitorInfo, NotificationGroup,
+    NotificationPosition, QUALITY_PRESETS, SecondSource, SidebarMonitor, SidebarSide, TargetView,
+    Topic, VIDEO_CODECS, captured_hotkey, clears_hotkey, clock, device_view, edit_config,
+    fetch_audio_devices, fetch_config, format_warning, microphone_mode, overrides_note, request,
+    saved_note, second_source_view, set_microphone_mode, set_mixed_tracks, sidebar_monitor_view,
+    source_level, stored_config, subscribe, switch_view, target_view, update_video,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -30,20 +32,21 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
     MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT, INPUT_MOUSE, SendInput, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+};
 use windows::Win32::UI::Shell::{
     FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_SYSTEM_FOREGROUND, FindWindowW, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, HWND_TOPMOST, PostMessageW, SW_HIDE, SW_SHOWNA,
-    SW_SHOWNORMAL, SWP_NOACTIVATE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
+    ClipCursor, EVENT_SYSTEM_FOREGROUND, FindWindowW, GWL_EXSTYLE, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_TOPMOST, IsIconic, IsWindow, PostMessageW, SW_HIDE,
+    SW_SHOWNA, SW_SHOWNORMAL, SWP_NOACTIVATE, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WINEVENT_OUTOFCONTEXT, WM_CLOSE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -52,13 +55,24 @@ slint::include_modules!();
 
 static SIDEBAR: AtomicIsize = AtomicIsize::new(0);
 static WAS_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The window that had the foreground before the sidebar, to give it back on closing.
+static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
+static CLOSING: AtomicBool = AtomicBool::new(false);
+
+/// The shortcut rows that are treated differently, counted from 1.
+const PUSH_TO_TALK: i32 = 6;
+const OPEN_POPUP: i32 = 7;
+const SWITCH_SOURCE: i32 = 8;
 
 thread_local! {
     static DEVICES: RefCell<Vec<AudioDeviceInfo>> = const { RefCell::new(Vec::new()) };
     static AUDIO: RefCell<AudioProfile> = RefCell::default();
     static METERS: RefCell<MeterFeed> = RefCell::default();
     /// What the text fields were last filled with; order of `TEXTS`.
-    static LOADED: RefCell<[SharedString; 4]> = RefCell::default();
+    static LOADED: RefCell<[SharedString; 5]> = RefCell::default();
+    /// The last settings and status, for what depends on both.
+    static CONFIG: RefCell<Option<EngineConfig>> = const { RefCell::new(None) };
+    static STATUS: RefCell<Option<EngineStatus>> = const { RefCell::new(None) };
     /// The settings may be asked for once more when that failed.
     static RETRY: Cell<bool> = const { Cell::new(false) };
     static SIDE: Cell<SidebarSide> = const { Cell::new(SidebarSide::Left) };
@@ -70,6 +84,10 @@ thread_local! {
     static DISPLAYS: RefCell<Vec<MonitorInfo>> = RefCell::default();
     /// The stored choice of the monitor picker, and the settings behind the entries it shows.
     static OPENS_ON: RefCell<(SidebarMonitor, Vec<SidebarMonitor>)> = RefCell::default();
+    /// Windows and displays for the second source; none until they are listed.
+    static SOURCES: RefCell<Option<CaptureSources>> = const { RefCell::new(None) };
+    /// The settings behind the entries of the second source picker.
+    static SECONDS: RefCell<Vec<SecondSource>> = RefCell::default();
 }
 
 type Rect = (i32, i32, i32, i32);
@@ -84,7 +102,7 @@ struct Choices {
 type Text = (fn(&Sidebar) -> SharedString, fn(&Sidebar, SharedString));
 
 /// The text fields: what is typed there is stored only when it is applied.
-const TEXTS: [Text; 4] = [
+const TEXTS: [Text; 5] = [
     (Sidebar::get_bitrate_text, Sidebar::set_bitrate_text),
     (
         Sidebar::get_replay_seconds_text,
@@ -95,6 +113,10 @@ const TEXTS: [Text; 4] = [
         Sidebar::set_replay_memory_text,
     ),
     (Sidebar::get_output_directory, Sidebar::set_output_directory),
+    (
+        Sidebar::get_storage_limit_text,
+        Sidebar::set_storage_limit_text,
+    ),
 ];
 
 fn page_title(page: i32) -> &'static str {
@@ -141,7 +163,34 @@ fn capture_target_view(target: &CaptureTarget, sources: Option<&CaptureSources>)
     view
 }
 
+/// The warning about the format and the note about a game's own settings, both from the last
+/// settings and status.
+fn show_notes(ui: &Sidebar) {
+    CONFIG.with_borrow(|config| {
+        STATUS.with_borrow(|status| {
+            let (mut warning, mut note, mut microphone) = (String::new(), String::new(), false);
+            if let (Some(config), Some(status)) = (config, status) {
+                let running = status.video_codec.map(|codec| (codec, status.hdr));
+                warning = format_warning(config.video_codec, config.hdr_recording, running);
+                note = overrides_note(config, status);
+                let profile = status
+                    .executable
+                    .as_deref()
+                    .and_then(|program| config.game_profile(program));
+                microphone = !note.is_empty()
+                    && profile
+                        .is_some_and(|p| p.microphone.is_some() || p.microphone_mode.is_some());
+            }
+            ui.set_format_warning(warning.into());
+            ui.set_overrides(note.into());
+            ui.set_microphone_overridden(microphone);
+        });
+    });
+}
+
 fn show(ui: &Sidebar, status: Option<EngineStatus>, choices: &Mutex<Choices>) {
+    STATUS.set(status.clone());
+    show_notes(ui);
     let Some(s) = status else {
         ui.set_connection(Connection::Offline);
         ui.set_config_loaded(false);
@@ -164,6 +213,10 @@ fn show(ui: &Sidebar, status: Option<EngineStatus>, choices: &Mutex<Choices>) {
     ui.set_headline(headline.into());
     ui.set_detail(detail.into());
     ui.set_problem(s.last_error.clone().unwrap_or_default().into());
+    let switch = switch_view(&s);
+    ui.set_switch_second(switch.as_ref().is_some_and(|view| view.second));
+    ui.set_switch_note(switch.as_ref().map_or("", |view| view.note.as_str()).into());
+    ui.set_switch_action(switch.map_or("", |view| view.action).into());
 
     let Ok(mut choices) = choices.lock() else {
         return;
@@ -179,7 +232,7 @@ fn show(ui: &Sidebar, status: Option<EngineStatus>, choices: &Mutex<Choices>) {
     let note = if s.capturing {
         format!(
             "Applies the next time capture starts. Now capturing {}.",
-            s.executable.as_deref().unwrap_or("?")
+            s.captured().unwrap_or("?")
         )
     } else {
         view.note
@@ -249,6 +302,42 @@ fn show_monitors(ui: &Sidebar) {
     });
 }
 
+/// The second source picker, from the last settings and list of sources.
+fn show_second(ui: &Sidebar) {
+    let Some(second) =
+        CONFIG.with_borrow(|config| config.as_ref().map(|c| c.source_switch.second.clone()))
+    else {
+        return;
+    };
+    let view = SOURCES.with_borrow(|sources| {
+        let mut view = second_source_view(
+            &second,
+            sources.as_ref().unwrap_or(&CaptureSources::default()),
+        );
+        // Not called missing before the sources are listed.
+        if sources.is_none() && view.missing {
+            view.labels[view.index] = match &second {
+                SecondSource::Window { exe } => exe.clone(),
+                _ => "Chosen display".into(),
+            };
+            view.missing = false;
+        }
+        view
+    });
+    let current: Vec<SharedString> = ui.get_second_model().iter().collect();
+    if current
+        .iter()
+        .map(|s| s.as_str())
+        .ne(view.labels.iter().map(String::as_str))
+    {
+        let labels: Vec<SharedString> = view.labels.iter().map(SharedString::from).collect();
+        ui.set_second_model(ModelRc::new(VecModel::from(labels)));
+    }
+    ui.set_second_index(view.index as i32);
+    ui.set_second_missing(view.missing);
+    SECONDS.set(view.values);
+}
+
 fn show_picked(ui: &Sidebar) {
     let (position, seconds) = PICKED.get();
     ui.set_notification_position(position);
@@ -301,15 +390,66 @@ fn show_side(ui: &Sidebar, side: SidebarSide) {
     }
 }
 
+/// The size of an hour of recording: 450 MB for each Mbps.
+fn per_hour(mbps: u32) -> String {
+    let megabytes = f64::from(mbps) * 450.0;
+    let size = if megabytes < 1000.0 {
+        format!("{megabytes:.0} MB")
+    } else {
+        let gigabytes = format!("{:.1}", megabytes / 1000.0);
+        format!("{} GB", gigabytes.trim_end_matches(".0"))
+    };
+    format!("{mbps} Mbps, about {size} per hour of recording.")
+}
+
+/// The quality preset and the format of the settings; no preset for another bitrate.
+fn show_quality(ui: &Sidebar, config: &EngineConfig) {
+    let preset = QUALITY_PRESETS
+        .iter()
+        .position(|mbps| *mbps == config.bitrate_mbps);
+    ui.set_preset(preset.map_or(-1, |at| at as i32));
+    ui.set_per_hour(per_hour(config.bitrate_mbps).into());
+    let format = VIDEO_CODECS
+        .iter()
+        .position(|codec| *codec == config.video_codec);
+    ui.set_format(format.unwrap_or(0) as i32);
+}
+
+/// The storage limit as typed; over the limit recordings are deleted, so nothing is guessed.
+fn set_storage_limit(config: &mut EngineConfig, text: &str) -> Result<(), String> {
+    config.storage_limit_gb = text
+        .trim()
+        .parse()
+        .ok()
+        .filter(|gb| *gb == 0 || (MIN_STORAGE_LIMIT_GB..=1_000_000).contains(gb))
+        .ok_or_else(|| {
+            format!("Storage limit: enter {MIN_STORAGE_LIMIT_GB} GB or more, or 0 for no limit.")
+        })?;
+    Ok(())
+}
+
+/// What was pressed for the shortcut `field`; an empty string leaves it without keys.
+fn pressed_keys(
+    field: i32,
+    text: &str,
+    [control, alt, shift, meta]: [bool; 4],
+) -> Result<Option<String>, String> {
+    if matches!(field, OPEN_POPUP | SWITCH_SOURCE) && clears_hotkey(text) {
+        return Ok(Some(String::new()));
+    }
+    captured_hotkey(text, control, alt, shift, meta, field == PUSH_TO_TALK)
+}
+
 /// Fills the text fields, but leaves what was typed and not applied yet.
 fn show_texts(ui: &Sidebar, config: &EngineConfig) {
-    let stored: [SharedString; 4] = [
+    let stored: [SharedString; 5] = [
         config.bitrate_mbps.to_string().into(),
         config.replay.duration_seconds.to_string().into(),
         (config.replay.memory_bytes / (1024 * 1024))
             .to_string()
             .into(),
         config.output_directory.as_str().into(),
+        config.storage_limit_gb.to_string().into(),
     ];
     let loaded = LOADED.replace(stored.clone());
     for (((get, set), stored), loaded) in TEXTS.into_iter().zip(stored).zip(loaded) {
@@ -349,6 +489,12 @@ fn apply_config(ui: &Sidebar, config: &EngineConfig) {
     AUDIO.set(config.audio.clone());
     show_devices(ui);
     show_texts(ui, config);
+    show_quality(ui, config);
+    CONFIG.set(Some(config.clone()));
+    show_notes(ui);
+    ui.set_return_with_game(config.source_switch.return_with_game);
+    ui.set_keep_after_game(config.source_switch.keep_after_game);
+    show_second(ui);
     let keys = &config.hotkeys;
     let hotkeys = [
         &keys.save_replay,
@@ -357,6 +503,8 @@ fn apply_config(ui: &Sidebar, config: &EngineConfig) {
         &keys.toggle_sidebar,
         &keys.screenshot,
         &keys.push_to_talk,
+        &keys.open_popup,
+        &keys.switch_source,
     ];
     ui.set_hotkeys(ModelRc::from(hotkeys.map(SharedString::from)));
     ui.set_microphone_mode(microphone_mode(&config.audio));
@@ -435,6 +583,7 @@ where
                     show_devices(&ui);
                     show_picked(&ui);
                     show_monitors(&ui);
+                    show_second(&ui);
                     ui.set_notice(error.into());
                 }
             }
@@ -510,6 +659,8 @@ fn list_sources(weak: &Weak<Sidebar>, choices: &Arc<Mutex<Choices>>, latest: &Ar
             let sources = sources.unwrap_or_default();
             DISPLAYS.set(sources.monitors.clone());
             show_monitors(&ui);
+            SOURCES.set(Some(sources.clone()));
+            show_second(&ui);
             if let Ok(mut choices) = choices.lock() {
                 choices.sources = Some(sources);
             }
@@ -527,7 +678,7 @@ fn set_page(ui: &Sidebar, page: i32) {
     follow_levels(ui, page == 5);
     ui.set_hotkey_capture(0);
     ui.set_page_title(page_title(page).into());
-    if !matches!(page, 1 | 8) {
+    if page != 1 {
         refresh_config(&ui.as_weak());
     }
 }
@@ -539,6 +690,13 @@ static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
 fn now_ms() -> u64 {
     STARTED.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Whether a mouse button is down or was pressed since the last call.
+fn clicked() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .map(|button| unsafe { GetAsyncKeyState(i32::from(button.0)) } != 0)
+        .contains(&true)
 }
 
 unsafe extern "system" fn on_foreground(
@@ -554,12 +712,16 @@ unsafe extern "system" fn on_foreground(
     if window == sidebar {
         ACTIVE_AT_MS.store(now_ms(), Ordering::Relaxed);
         WAS_ACTIVE.store(true, Ordering::Relaxed);
-    } else if WAS_ACTIVE.load(Ordering::Relaxed) {
+        // Only clicks from now on count.
+        clicked();
+        // A game may hold the pointer inside its window.
+        let _ = unsafe { ClipCursor(None) };
+    } else if WAS_ACTIVE.load(Ordering::Relaxed) && !CLOSING.load(Ordering::Relaxed) {
         // A game (or a late activation requested before the hotkey) can take focus back right
-        // after the sidebar opens; reclaim it once within 750 ms instead of closing.
+        // after the sidebar opens; reclaim it once within 750 ms instead of closing. A click is
+        // the user's own choice.
         let recent = now_ms().saturating_sub(ACTIVE_AT_MS.load(Ordering::Relaxed)) < 750;
-        if recent && !RECLAIMED.swap(true, Ordering::Relaxed) {
-            take_focus(sidebar);
+        if recent && !clicked() && !RECLAIMED.swap(true, Ordering::Relaxed) && take_focus(sidebar) {
             return;
         }
         WAS_ACTIVE.store(false, Ordering::Relaxed);
@@ -571,22 +733,46 @@ unsafe extern "system" fn on_foreground(
     }
 }
 
+/// Brings the sidebar to the front. The game must lose the focus once and cleanly: with its input
+/// queue attached to ours, or the focus going back and forth, a game that holds the pointer keeps
+/// turning the camera or does not take the pointer again afterwards (Valheim).
 fn take_focus(window: HWND) -> bool {
     unsafe {
-        let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
-        let this_thread = GetCurrentThreadId();
-        let _ = AttachThreadInput(this_thread, foreground_thread, true);
-        let _ = SetForegroundWindow(window);
-        let _ = AttachThreadInput(this_thread, foreground_thread, false);
-        let focused = GetForegroundWindow() == window;
-        if focused {
-            let _ = SetActiveWindow(window);
-            let _ = SetFocus(Some(window));
-            // Not marked active here: WinEvents arrive later and in order, so a stale foreground
-            // event queued before ours would otherwise read as "focus lost" and close the sidebar.
-            // `on_foreground` marks it active when our own event arrives.
+        if SetForegroundWindow(window).as_bool() && GetForegroundWindow() == window {
+            return true;
         }
-        focused
+        // The engine's permission ends with the next input to another window, so while the mouse
+        // moves. Windows lets the sender of the last input take the front; this one moves nothing.
+        let nothing = INPUT {
+            r#type: INPUT_MOUSE,
+            ..Default::default()
+        };
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(window);
+        GetForegroundWindow() == window
+    }
+}
+
+/// Gives the foreground back while the sidebar still has it, before its window goes away. When the
+/// user has chosen another window, that one keeps it.
+fn give_focus_back() {
+    // What follows is no focus loss to take back.
+    CLOSING.store(true, Ordering::Relaxed);
+    let sidebar = HWND(SIDEBAR.load(Ordering::Relaxed) as *mut _);
+    let previous = HWND(PREVIOUS.load(Ordering::Relaxed) as *mut _);
+    unsafe {
+        if sidebar.is_invalid() || GetForegroundWindow() != sidebar {
+            return;
+        }
+        if previous.is_invalid()
+            || !IsWindow(Some(previous)).as_bool()
+            || IsIconic(previous).as_bool()
+        {
+            return;
+        }
+        if SetForegroundWindow(previous).as_bool() {
+            eprintln!("sidebar: focus given back");
+        }
     }
 }
 
@@ -663,8 +849,7 @@ fn monitor_dpi(rect: Rect) -> u32 {
     }
 }
 
-/// Docks to the game monitor, hides from taskbar/Alt-Tab and takes focus exactly once. Unlike the
-/// tray popup there is no overflow-flyout owner that can take focus back, so no focus retry loop.
+/// Docks to the game monitor, hides from taskbar/Alt-Tab and takes focus.
 fn place(monitor: Option<Rect>) -> bool {
     unsafe {
         let Ok(window) = FindWindowW(None, w!("Latch Sidebar")) else {
@@ -723,6 +908,15 @@ fn main() -> Result<(), slint::PlatformError> {
             let value = |i: usize| args.get(at + i)?.parse::<i32>().ok();
             Some((value(1)?, value(2)?, value(3)?, value(4)?))
         });
+    // Read before there is a window of our own that could take the foreground.
+    PREVIOUS.store(
+        unsafe { GetForegroundWindow() }.0 as isize,
+        Ordering::Relaxed,
+    );
+    // Shown without focus: it would come and go while the window is docked.
+    slint::BackendSelector::new()
+        .with_winit_window_attributes_hook(|attributes| attributes.with_active(false))
+        .select()?;
     let ui = Sidebar::new()?;
     let stored = stored_config();
     show_theme(&ui, stored.appearance);
@@ -733,7 +927,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let weak = ui.as_weak();
     ui.on_dismiss(|| {
+        give_focus_back();
         let _ = slint::quit_event_loop();
+    });
+    // WM_CLOSE: the sidebar hotkey again, or another window in front.
+    ui.window().on_close_requested(|| {
+        give_focus_back();
+        slint::CloseRequestResponse::HideWindow
     });
     ui.on_navigate({
         let weak = weak.clone();
@@ -877,6 +1077,23 @@ fn main() -> Result<(), slint::PlatformError> {
             }
         }
     });
+    ui.on_switch_source({
+        let weak = weak.clone();
+        move |second| send(&weak, ControlCommand::SwitchSource { second })
+    });
+    ui.on_pick_second({
+        let weak = weak.clone();
+        move |index| {
+            let Some(second) = SECONDS.with_borrow(|values| values.get(index as usize).cloned())
+            else {
+                return;
+            };
+            change_config(&weak, false, move |config| {
+                config.source_switch.second = second;
+                Ok(())
+            });
+        }
+    });
     ui.on_set_flag({
         let weak = weak.clone();
         move |field, value| {
@@ -887,6 +1104,8 @@ fn main() -> Result<(), slint::PlatformError> {
                     3 => config.recording_includes_replay = value,
                     4 => config.audio.system = value,
                     9 => set_mixed_tracks(&mut config.audio, value),
+                    10 => config.source_switch.return_with_game = value,
+                    11 => config.source_switch.keep_after_game = value,
                     20..=25 => {
                         let group = NotificationGroup::ALL[field as usize - 20];
                         *config.notification_types.switch(group) = value;
@@ -955,6 +1174,42 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         }
     });
+    ui.on_pick_preset({
+        let weak = weak.clone();
+        move |index| {
+            let Some(&mbps) = QUALITY_PRESETS.get(index as usize) else {
+                return;
+            };
+            // The bitrate field follows the preset; what is typed in the others stays.
+            if let Some(ui) = weak.upgrade() {
+                ui.set_bitrate_text(LOADED.with_borrow(|loaded| loaded[0].clone()));
+            }
+            change_config(&weak, true, move |config| {
+                config.bitrate_mbps = mbps;
+                Ok(())
+            });
+        }
+    });
+    ui.on_pick_format({
+        let weak = weak.clone();
+        move |index| {
+            let Some(&codec) = VIDEO_CODECS.get(index as usize) else {
+                return;
+            };
+            change_config(&weak, true, move |config| {
+                config.video_codec = codec;
+                Ok(())
+            });
+        }
+    });
+    ui.on_save_limit({
+        let weak = weak.clone();
+        move |limit| {
+            change_config(&weak, false, move |config| {
+                set_storage_limit(config, &limit)
+            });
+        }
+    });
     ui.on_pick_device({
         let weak = weak.clone();
         move |microphone, index| {
@@ -995,7 +1250,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_capture_hotkey({
         let weak = weak.clone();
         move |field, text, control, alt, shift, meta| {
-            let captured = captured_hotkey(&text, control, alt, shift, meta, field == 6);
+            let captured = pressed_keys(field, &text, [control, alt, shift, meta]);
             let combo = match captured {
                 Ok(Some(combo)) => combo,
                 Ok(None) => return,
@@ -1016,7 +1271,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     3 => config.hotkeys.toggle_replay = combo,
                     4 => config.hotkeys.toggle_sidebar = combo,
                     5 => config.hotkeys.screenshot = combo,
-                    6 => config.hotkeys.push_to_talk = combo,
+                    PUSH_TO_TALK => config.hotkeys.push_to_talk = combo,
+                    OPEN_POPUP => config.hotkeys.open_popup = combo,
+                    SWITCH_SOURCE => config.hotkeys.switch_source = combo,
                     _ => return Err("unknown hotkey".into()),
                 }
                 Ok(())
@@ -1031,15 +1288,43 @@ fn main() -> Result<(), slint::PlatformError> {
     let placement_timer = Rc::new(slint::Timer::default());
     let timer_weak = Rc::downgrade(&placement_timer);
     let attempts = std::cell::Cell::new(0);
+    let placed = std::cell::Cell::new(false);
     placement_timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(30),
         move || {
             attempts.set(attempts.get() + 1);
-            if place(monitor) {
-                if let Some(timer) = timer_weak.upgrade() {
-                    timer.stop();
+            if placed.get() {
+                // Input can come between the two steps of `take_focus`: try again for a moment.
+                // shortcut: a game running as administrator refuses the input, so with a moving
+                // mouse it keeps the focus; upgrade when the engine can run elevated too.
+                let sidebar = HWND(SIDEBAR.load(Ordering::Relaxed) as *mut _);
+                let previous = PREVIOUS.load(Ordering::Relaxed);
+                let front = unsafe { GetForegroundWindow() };
+                let settled = if WAS_ACTIVE.load(Ordering::Relaxed)
+                    || CLOSING.load(Ordering::Relaxed)
+                    || front == sidebar
+                {
+                    true
+                } else if previous != 0 && !front.is_invalid() && front.0 as isize != previous {
+                    // The user has gone to another window meanwhile.
+                    unsafe {
+                        let _ = PostMessageW(Some(sidebar), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                    true
+                } else {
+                    take_focus(sidebar)
+                };
+                if settled || attempts.get() > 60 {
+                    if !settled {
+                        eprintln!("sidebar: could not take the focus");
+                    }
+                    if let Some(timer) = timer_weak.upgrade() {
+                        timer.stop();
+                    }
                 }
+            } else if place(monitor) {
+                placed.set(true);
             } else if attempts.get() > 60 {
                 // Never leave an invisible overlay process alive if window creation failed.
                 let _ = slint::quit_event_loop();
@@ -1212,6 +1497,91 @@ mod tests {
     }
 
     #[test]
+    fn delete_clears_only_the_optional_shortcuts() {
+        for text in ["\u{8}", "\u{7f}"] {
+            let none = [false; 4];
+            for field in [OPEN_POPUP, SWITCH_SOURCE] {
+                assert_eq!(pressed_keys(field, text, none), Ok(Some(String::new())));
+            }
+            for field in 1..OPEN_POPUP {
+                assert_eq!(pressed_keys(field, text, none), Ok(None));
+            }
+        }
+    }
+
+    #[test]
+    fn a_storage_limit_is_none_or_large_enough() {
+        let mut config = EngineConfig::default();
+        for (text, stored) in [(" 250 ", 250), ("5", 5), ("0", 0)] {
+            set_storage_limit(&mut config, text).unwrap();
+            assert_eq!(config.storage_limit_gb, stored);
+        }
+        config.storage_limit_gb = 50;
+        for text in ["", "4", "-5", "5.5", "1000001", "99999999999"] {
+            assert!(set_storage_limit(&mut config, text).is_err(), "{text}");
+            assert_eq!(config.storage_limit_gb, 50);
+        }
+    }
+
+    #[test]
+    fn says_the_size_of_an_hour() {
+        assert_eq!(
+            per_hour(30),
+            "30 Mbps, about 13.5 GB per hour of recording."
+        );
+        assert_eq!(per_hour(20), "20 Mbps, about 9 GB per hour of recording.");
+        assert_eq!(per_hour(1), "1 Mbps, about 450 MB per hour of recording.");
+    }
+
+    /// Presets, format and notes, from settings and status that arrive one after the other.
+    #[test]
+    fn follows_quality_format_and_the_settings_of_a_game() {
+        let window = slint::platform::software_renderer::MinimalSoftwareWindow::new(
+            slint::platform::software_renderer::RepaintBufferType::NewBuffer,
+        );
+        slint::platform::set_platform(Box::new(Headless(window))).unwrap();
+        let ui = Sidebar::new().unwrap();
+        let mut config = EngineConfig {
+            bitrate_mbps: 50,
+            video_codec: latch_shared::VideoCodec::Hevc,
+            ..Default::default()
+        };
+        config.game_profiles = vec![latch_shared::GameProfile {
+            exe: "game.exe".into(),
+            microphone: Some(false),
+            ..Default::default()
+        }];
+        let choices = Mutex::new(Choices::default());
+        let status = EngineStatus {
+            capturing: true,
+            executable: Some("game.exe".into()),
+            video_codec: Some(latch_shared::VideoCodec::H264),
+            ..Default::default()
+        };
+        show(&ui, Some(status.clone()), &choices);
+        assert_eq!(ui.get_overrides(), "", "no settings yet");
+
+        apply_config(&ui, &config);
+        assert_eq!((ui.get_preset(), ui.get_format()), (2, 1));
+        assert!(ui.get_format_warning().contains("H.264"));
+        assert!(ui.get_overrides().starts_with("game has its own settings"));
+        assert!(ui.get_microphone_overridden());
+
+        config.bitrate_mbps = 37;
+        config.video_codec = latch_shared::VideoCodec::H264;
+        config.game_profiles[0].microphone = None;
+        config.game_profiles[0].bitrate_mbps = Some(12);
+        apply_config(&ui, &config);
+        assert_eq!((ui.get_preset(), ui.get_format()), (-1, 0));
+        assert_eq!(ui.get_format_warning(), "");
+        assert!(ui.get_overrides().contains("12 Mbps"));
+        assert!(!ui.get_microphone_overridden());
+
+        show(&ui, None, &choices);
+        assert_eq!(ui.get_overrides(), "");
+    }
+
+    #[test]
     fn a_target_is_not_called_missing_before_the_windows_are_listed() {
         let target = CaptureTarget::Window { exe: "game".into() };
         let view = capture_target_view(&target, None);
@@ -1222,6 +1592,50 @@ mod tests {
                 .labels
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn offers_the_switch_and_keeps_the_chosen_second_source() {
+        let window = slint::platform::software_renderer::MinimalSoftwareWindow::new(
+            slint::platform::software_renderer::RepaintBufferType::NewBuffer,
+        );
+        slint::platform::set_platform(Box::new(Headless(window))).unwrap();
+        let ui = Sidebar::new().unwrap();
+        let choices = Mutex::new(Choices::default());
+        let mut status = EngineStatus {
+            capturing: true,
+            ..Default::default()
+        };
+        show(&ui, Some(status.clone()), &choices);
+        assert_eq!(ui.get_switch_action(), "");
+        status.can_switch_source = true;
+        show(&ui, Some(status.clone()), &choices);
+        assert!(ui.get_switch_second());
+        assert_eq!(ui.get_switch_note(), "");
+        status.second_source = Some("Display 2".into());
+        show(&ui, Some(status), &choices);
+        assert!(!ui.get_switch_second());
+        assert_eq!(ui.get_switch_action(), "Back to game");
+        assert!(ui.get_switch_note().contains("Display 2"));
+
+        let mut config = EngineConfig::default();
+        config.source_switch.second = SecondSource::Window {
+            exe: "firefox.exe".into(),
+        };
+        config.source_switch.keep_after_game = true;
+        apply_config(&ui, &config);
+        assert!(!ui.get_return_with_game() && ui.get_keep_after_game());
+        let chosen = || {
+            ui.get_second_model()
+                .row_data(ui.get_second_index() as usize)
+                .unwrap()
+        };
+        assert_eq!(chosen(), "firefox.exe");
+        assert!(!ui.get_second_missing(), "not listed yet");
+        SOURCES.set(Some(CaptureSources::default()));
+        show_second(&ui);
+        assert_eq!(chosen(), "firefox.exe (not open)");
+        assert!(ui.get_second_missing());
     }
 
     #[test]

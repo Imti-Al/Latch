@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use crate::{
     AudioDeviceInfo, AudioProfile, AudioTracks, CaptureSources, CaptureTarget, ControlCommand,
-    ControlRequest, EngineConfig, EngineEvent, GameCapture, GameProfile, MeterLevel,
-    MicrophoneMode, MonitorInfo, SidebarMonitor, parse_held_key, parse_hotkey, request,
-    subscribe_meters,
+    ControlRequest, EngineConfig, EngineEvent, EngineStatus, GameCapture, GameProfile, MeterLevel,
+    MicrophoneMode, MonitorInfo, SecondSource, SidebarMonitor, VideoCodec, parse_held_key,
+    parse_hotkey, program_key, request, subscribe_meters,
 };
 
 pub fn clock(seconds: f64) -> String {
@@ -99,6 +99,104 @@ pub fn target_view(target: &CaptureTarget, sources: &CaptureSources) -> TargetVi
         note,
         warn,
     }
+}
+
+/// The one selector for the second source: `values[index]` is the current one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SecondSourceView {
+    pub labels: Vec<String>,
+    pub values: Vec<SecondSource>,
+    pub index: usize,
+    /// It is not available right now.
+    pub missing: bool,
+}
+
+pub fn second_source_view(second: &SecondSource, sources: &CaptureSources) -> SecondSourceView {
+    let mut labels = vec!["Display the game is on".to_owned()];
+    let mut values = vec![SecondSource::GameDisplay];
+    for monitor in &sources.monitors {
+        labels.push(monitor_label(monitor));
+        values.push(SecondSource::Display {
+            name: monitor.name.clone(),
+        });
+    }
+    for window in &sources.windows {
+        labels.push(window_label(&window.exe, &window.title));
+        values.push(SecondSource::Window {
+            exe: window.exe.clone(),
+        });
+    }
+    let same = |value: &SecondSource| match (value, second) {
+        (SecondSource::Window { exe }, SecondSource::Window { exe: wanted }) => {
+            program_key(exe) == program_key(wanted)
+        }
+        _ => value == second,
+    };
+    let found = values.iter().position(same);
+    if found.is_none() {
+        labels.push(match second {
+            SecondSource::GameDisplay => unreachable!("always listed"),
+            SecondSource::Display { .. } => "Display (not connected)".into(),
+            SecondSource::Window { exe } => format!("{exe} (not open)"),
+        });
+        values.push(second.clone());
+    }
+    SecondSourceView {
+        index: found.unwrap_or(values.len() - 1),
+        missing: found.is_none(),
+        labels,
+        values,
+    }
+}
+
+/// The switch between the game and the second source, as a button shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchView {
+    /// "Show display or window", "Back to game", "Cancel switch"; empty when the game has closed and only
+    /// the note is left to show.
+    pub action: &'static str,
+    /// What is captured instead of the game, or being waited for; empty while the game is shown.
+    pub note: String,
+    /// What the button sends in `ControlCommand::SwitchSource`.
+    pub second: bool,
+}
+
+/// `None` while there is nothing to switch.
+pub fn switch_view(status: &EngineStatus) -> Option<SwitchView> {
+    if !status.capturing {
+        return None;
+    }
+    if !status.can_switch_source {
+        return status.second_source.as_ref().map(|name| SwitchView {
+            action: "",
+            note: format!("Capturing {name}; the game has closed"),
+            second: true,
+        });
+    }
+    let (action, note, second) = match (&status.second_source, status.switching_source) {
+        (None, false) => ("Show display or window", String::new(), true),
+        (Some(name), false) => (
+            "Back to game",
+            format!("Capturing {name}, not the game"),
+            false,
+        ),
+        // Asking for what is still shown cancels the change.
+        (None, true) => (
+            "Cancel switch",
+            "Waiting for the other source".into(),
+            false,
+        ),
+        (Some(name), true) => (
+            "Cancel switch",
+            format!("Capturing {name} until the game shows a picture"),
+            true,
+        ),
+    };
+    Some(SwitchView {
+        action,
+        note,
+        second,
+    })
 }
 
 /// Entries of the selector for the sidebar's monitor.
@@ -476,6 +574,146 @@ pub fn set_profile_choice(profile: &mut GameProfile, field: ProfileField, choice
     }
 }
 
+/// Mbps of the quality presets Performance, Balanced and High.
+pub const QUALITY_PRESETS: [u32; 3] = [20, 30, 50];
+
+/// Order of the choices of Format.
+pub const VIDEO_CODECS: [VideoCodec; 3] = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+
+/// Says what the running capture records, where that is not the chosen format.
+pub fn format_warning(
+    chosen: VideoCodec,
+    hdr_chosen: bool,
+    running: Option<(VideoCodec, bool)>,
+) -> String {
+    let Some((running, hdr)) = running else {
+        return String::new();
+    };
+    // H.264 has no HDR, so the engine takes HEVC for it. Without HDR now, the next capture may be of
+    // another game that has it.
+    let next = match chosen {
+        VideoCodec::H264 if hdr && hdr_chosen => VideoCodec::Hevc,
+        other => other,
+    };
+    let leaves_hdr = hdr && !hdr_chosen;
+    if next == running && !leaves_hdr {
+        return String::new();
+    }
+    // The engine falls back to H.264, in HDR to HEVC, on a card that cannot encode the chosen format.
+    let fallback = if hdr {
+        VideoCodec::Hevc
+    } else {
+        VideoCodec::H264
+    };
+    let unless = if running == fallback && next != running && !leaves_hdr {
+        ", if the graphics card can record it"
+    } else {
+        ""
+    };
+    format!(
+        "This capture records {}{}. {} applies to the next one{unless}.",
+        running.label(),
+        if hdr { " in HDR" } else { "" },
+        next.label()
+    )
+}
+
+/// "2 min 5 s"
+pub fn length_label(seconds: u32) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, seconds) => format!("{seconds} s"),
+        (1, 0) => "60 s".into(),
+        (minutes, 0) => format!("{minutes} min"),
+        (minutes, seconds) => format!("{minutes} min {seconds} s"),
+    }
+}
+
+pub fn memory_label(mebibytes: u32) -> String {
+    if mebibytes.is_multiple_of(1024) {
+        format!("{} GB", mebibytes / 1024)
+    } else {
+        format!("{mebibytes} MB")
+    }
+}
+
+pub fn mebibytes(bytes: u64) -> u32 {
+    u32::try_from(bytes >> 20).unwrap_or(u32::MAX)
+}
+
+/// What a game does differently, in a line.
+pub fn profile_summary(profile: &GameProfile) -> String {
+    let choice = |field, names: &[&'static str]| {
+        let choice = profile_choice(profile, field);
+        (choice > 0).then(|| names[choice as usize - 1].to_owned())
+    };
+    let parts = [
+        choice(
+            ProfileField::AutoCapture,
+            &["automatic replay on", "automatic replay off"],
+        ),
+        choice(ProfileField::Capture, &["Windows capture", "whole display"]),
+        profile.bitrate_mbps.map(|mbps| format!("{mbps} Mbps")),
+        profile
+            .replay_seconds
+            .map(|seconds| format!("replay {}", length_label(seconds))),
+        profile
+            .replay_memory_bytes
+            .map(|bytes| format!("limit {}", memory_label(mebibytes(bytes)))),
+        choice(
+            ProfileField::SystemAudio,
+            &["system sound on", "system sound off"],
+        ),
+        choice(
+            ProfileField::Microphone,
+            &[
+                "microphone always on",
+                "microphone push to talk",
+                "microphone off",
+            ],
+        ),
+        choice(
+            ProfileField::AudioTracks,
+            &["separate tracks", "one mixed track"],
+        ),
+    ];
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    if parts.is_empty() {
+        "same as everywhere".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Says that the captured program has settings of its own, which the general ones do not change.
+/// Empty when nothing is captured or it has none.
+pub fn overrides_note(config: &EngineConfig, status: &EngineStatus) -> String {
+    let program = status.executable.as_deref().filter(|_| status.capturing);
+    let Some(profile) = program.and_then(|program| config.game_profile(program)) else {
+        return String::new();
+    };
+    // Whether it is captured by itself no longer matters.
+    let mut profile = profile.clone();
+    profile.auto_capture = None;
+    let own = GameProfile {
+        exe: profile.exe.clone(),
+        ..Default::default()
+    };
+    if profile == own {
+        return String::new();
+    }
+    let name = profile.exe.trim();
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    format!(
+        "{name} has its own settings: {}. Change them in the Latch app under Games.",
+        profile_summary(&profile)
+    )
+}
+
+/// Delete or Backspace, which leave a shortcut that may be empty without keys.
+pub fn clears_hotkey(text: &str) -> bool {
+    matches!(text, "\u{8}" | "\u{7f}")
+}
+
 /// A key press as a shortcut string; `None` while only modifiers are held. `held` = push-to-talk, which
 /// may be a bare key.
 pub fn captured_hotkey(
@@ -601,6 +839,78 @@ mod tests {
     }
 
     #[test]
+    fn another_format_than_the_running_one_is_told() {
+        use VideoCodec::{Av1, H264, Hevc};
+        for (chosen, hdr, running) in [
+            (Hevc, false, None),
+            (Av1, true, Some((Av1, true))),
+            (H264, true, Some((Hevc, true))),
+            (H264, true, Some((H264, false))),
+        ] {
+            assert_eq!(format_warning(chosen, hdr, running), "");
+        }
+        for (chosen, hdr, running, text) in [
+            (
+                H264,
+                false,
+                (Hevc, false),
+                "This capture records HEVC. H.264 applies to the next one.",
+            ),
+            (
+                Av1,
+                false,
+                (H264, false),
+                "This capture records H.264. AV1 applies to the next one, if the graphics card can record it.",
+            ),
+            (
+                Av1,
+                true,
+                (Hevc, true),
+                "This capture records HEVC in HDR. AV1 applies to the next one, if the graphics card can record it.",
+            ),
+            (
+                H264,
+                true,
+                (Av1, true),
+                "This capture records AV1 in HDR. HEVC applies to the next one.",
+            ),
+            (
+                H264,
+                false,
+                (Hevc, true),
+                "This capture records HEVC in HDR. H.264 applies to the next one.",
+            ),
+        ] {
+            assert_eq!(format_warning(chosen, hdr, Some(running)), text);
+        }
+    }
+
+    #[test]
+    fn a_captured_program_with_its_own_settings_is_named() {
+        let mut config = EngineConfig {
+            game_profiles: vec![GameProfile {
+                exe: "Valheim.exe".into(),
+                auto_capture: Some(true),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut status = EngineStatus {
+            capturing: true,
+            executable: Some("valheim".into()),
+            ..Default::default()
+        };
+        assert_eq!(overrides_note(&config, &status), "");
+        config.game_profiles[0].bitrate_mbps = Some(50);
+        assert_eq!(
+            overrides_note(&config, &status),
+            "Valheim has its own settings: 50 Mbps. Change them in the Latch app under Games."
+        );
+        status.capturing = false;
+        assert_eq!(overrides_note(&config, &status), "");
+    }
+
+    #[test]
     fn device_choices_cover_defaults_mixers_partial_and_missing_names() {
         let device = |name: &str, input, default| AudioDeviceInfo {
             name: name.into(),
@@ -656,5 +966,51 @@ mod tests {
         assert_eq!((window.mode, window.index, window.warn), (1, 0, true));
         assert_eq!(window.labels, ["game (not open)"]);
         assert!(!target_view(&CaptureTarget::AnyGame, &sources).warn);
+    }
+
+    #[test]
+    fn a_missing_second_source_stays_selected() {
+        let sources = CaptureSources::default();
+        assert_eq!(
+            second_source_view(&SecondSource::GameDisplay, &sources).index,
+            0
+        );
+        let window = SecondSource::Window {
+            exe: "firefox.exe".into(),
+        };
+        let view = second_source_view(&window, &sources);
+        assert!(view.missing);
+        assert_eq!(view.values[view.index], window);
+        let open = CaptureSources {
+            windows: vec![crate::WindowInfo {
+                exe: "Firefox".into(),
+                title: "Guide".into(),
+            }],
+            ..Default::default()
+        };
+        let view = second_source_view(&window, &open);
+        assert_eq!((view.index, view.missing), (1, false));
+    }
+
+    #[test]
+    fn the_switch_offers_the_other_source_or_cancels() {
+        let mut status = EngineStatus {
+            capturing: true,
+            ..Default::default()
+        };
+        assert_eq!(switch_view(&status), None);
+        status.can_switch_source = true;
+        assert!(switch_view(&status).unwrap().second);
+        status.switching_source = true;
+        assert!(!switch_view(&status).unwrap().second);
+        status.second_source = Some("Display 1".into());
+        assert!(switch_view(&status).unwrap().second);
+        status.switching_source = false;
+        let view = switch_view(&status).unwrap();
+        assert!(!view.second && view.note.contains("Display 1"));
+        // The game has closed and the display stays: it must still be said.
+        status.can_switch_source = false;
+        let view = switch_view(&status).unwrap();
+        assert!(view.action.is_empty() && view.note.contains("Display 1"));
     }
 }

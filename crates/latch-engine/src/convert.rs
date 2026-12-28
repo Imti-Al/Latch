@@ -3,11 +3,36 @@ use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 use std::ptr::null_mut;
 
+use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_RATIONAL;
 use windows::core::{BOOL, Interface};
 
 use crate::gpu::D3d11;
+
+/// Where a picture of `input` size lies in one of `output` size: x, y, width, height, all even. It keeps
+/// its shape, with bars at two sides; a difference that only rounding the output size made is ignored.
+pub fn fit(input: (u32, u32), output: (u32, u32)) -> (u32, u32, u32, u32) {
+    let scaled =
+        |a: u32, b: u32, c: u32| (u64::from(a) * u64::from(b) / u64::from(c.max(1))) as u32;
+    let full = (0, 0, output.0, output.1);
+    let height = scaled(output.0, input.1, input.0);
+    let (width, height) = if height <= output.1 {
+        (output.0, height)
+    } else {
+        (scaled(output.1, input.0, input.1), output.1)
+    };
+    if output.0 - width <= 2 && output.1 - height <= 2 {
+        return full;
+    }
+    let (width, height) = ((width & !1).max(2), (height & !1).max(2));
+    (
+        (output.0 - width) / 2 & !1,
+        (output.1 - height) / 2 & !1,
+        width,
+        height,
+    )
+}
 
 pub struct VideoConverter {
     device: ID3D11VideoDevice,
@@ -65,6 +90,30 @@ impl VideoConverter {
                     _bitfield: (1 << 2) | (1 << 4),
                 },
             );
+            let output = (output_width, output_height);
+            let (x, y, width, height) = fit((input_width, input_height), output);
+            if (width, height) != output {
+                // The background fills what the picture leaves of the output, in every frame. In the
+                // output's own codes: NVIDIA does not limit the range of an RGB one.
+                let black = D3D11_VIDEO_COLOR {
+                    Anonymous: D3D11_VIDEO_COLOR_0 {
+                        YCbCr: D3D11_VIDEO_COLOR_YCbCrA {
+                            Y: 16.0 / 255.0,
+                            Cb: 128.0 / 255.0,
+                            Cr: 128.0 / 255.0,
+                            A: 1.0,
+                        },
+                    },
+                };
+                context.VideoProcessorSetOutputBackgroundColor(&processor, true, &black);
+                let place = RECT {
+                    left: x as i32,
+                    top: y as i32,
+                    right: (x + width) as i32,
+                    bottom: (y + height) as i32,
+                };
+                context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&place));
+            }
         }
         Ok(Self {
             device,
@@ -179,5 +228,77 @@ impl VideoConverter {
         }
         views.insert(key, view.clone());
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hdr::texture;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12};
+
+    #[test]
+    fn another_shape_is_centred_and_the_same_one_fills_the_picture() {
+        assert_eq!(fit((2560, 1440), (3840, 2160)), (0, 0, 3840, 2160));
+        assert_eq!(fit((3440, 1440), (2560, 1440)), (0, 184, 2560, 1070));
+        assert_eq!(fit((1080, 1920), (1920, 1080)), (656, 0, 606, 1080));
+        assert_eq!(fit((1, 5000), (1920, 1080)), (958, 0, 2, 1080));
+        // Sizes that rounding to even numbers made slightly different.
+        for input in [(3840, 2115), (5120, 2161), (1367, 769), (101, 33)] {
+            let output = crate::wgc::scaled_output_dimensions(input.0, input.1);
+            assert_eq!(fit(input, output), (0, 0, output.0, output.1), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn bars_are_black_whatever_the_output_held() {
+        let d3d = D3d11::new_nvidia().unwrap();
+        let (input_size, size) = ((256, 256), (512, 256));
+        let grey = |level: u32| 0xff00_0000 | level * 0x01_01_01;
+        let output = texture(&d3d.device, size, DXGI_FORMAT_NV12, false).unwrap();
+        let blit = |from: (u32, u32), level: u32| {
+            let input = texture(&d3d.device, from, DXGI_FORMAT_B8G8R8A8_UNORM, false).unwrap();
+            let pixels = vec![grey(level); (from.0 * from.1) as usize];
+            unsafe {
+                d3d.context.UpdateSubresource(
+                    &input,
+                    0,
+                    None,
+                    pixels.as_ptr().cast(),
+                    from.0 * 4,
+                    0,
+                )
+            };
+            VideoConverter::new(&d3d, from.0, from.1, size.0, size.1, 60)
+                .unwrap()
+                .convert(&input, &output)
+                .unwrap();
+        };
+        blit(size, 255);
+        blit(input_size, 128);
+        let staging = texture(&d3d.device, size, DXGI_FORMAT_NV12, true).unwrap();
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let at = |mapped: &D3D11_MAPPED_SUBRESOURCE, x: usize, y: usize| unsafe {
+            *mapped
+                .pData
+                .cast::<u8>()
+                .add(y * mapped.RowPitch as usize + x)
+        };
+        unsafe {
+            d3d.context.CopyResource(&staging, &output);
+            d3d.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .unwrap();
+        }
+        for y in [0, 100, 255] {
+            for x in [0, 60, 125, 386, 511] {
+                assert_eq!(at(&mapped, x, y), 16, "luma at {x},{y}");
+            }
+            assert!((at(&mapped, 256, y)).abs_diff(126) <= 2);
+        }
+        for x in [0, 1, 100, 101, 500, 501] {
+            assert!(at(&mapped, x, 256 + 50).abs_diff(128) <= 1, "chroma at {x}");
+        }
+        unsafe { d3d.context.Unmap(&staging, 0) };
     }
 }

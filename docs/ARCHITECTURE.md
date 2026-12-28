@@ -83,14 +83,18 @@ test apps stay in `target\release`).
   The producer no longer treats an engine-requested slot rebuild as a fault (no 1 s backoff; arming ~0.7 s). Script-
   tested (`tools\gl-check.ps1`, 29 checks incl. orientation, resize, context recreation, state restore); NVIDIA only,
   **no real OpenGL game yet**; an opengl32 process that never swaps waits out the 5 s attach timeout before WGC.
-- **Losing the hook or layer during a capture (2026-12-26, `FaultWatch`, `WgcFallback` in `session.rs`):** a game may change to a
+- **Losing the hook or layer during a capture (2026-12-26, `FaultWatch` in `session/stage.rs`):** a game may change to a
   swapchain, adapter or window whose pictures Latch cannot get directly. Every producer repeats a lasting fault (hook 1/s, layer 4/s);
   new faults at two polls with no frame between them and at least 1 s without a picture hand the session to WGC. The encoder, picture size,
   replay, running recording and audio go on in the same file, about 2 s without pictures. The game's current window is taken, also a new
   one; while it is minimised the switch waits. A game that only pauses (loading) reports no faults and is left alone. An explicit `hook`
-  backend never switches; WGC stays until the capture ends. `capture_backend` and `last_error` say so.
+  backend never switches; WGC stays until the capture ends or the source is switched (below). `capture_backend` and
+  `last_error` say so.
 - **WGC (Windows.Graphics.Capture) fallback / non-game targets.** Fixed 60 fps via 1 ms `MinUpdateInterval` and a
-  nearest-slot `FramePacer::select_grid`. Used when the hook is rejected or unsuitable and for display capture.
+  nearest-slot `FramePacer::select_grid`. Used when the hook is rejected or unsuitable and for display capture. It
+  follows a window's new size. Windows sends no pictures of a source that stands still: the engine then encodes the last one again once a
+  second, and at once when a recording waits for its first picture, and forces a key frame after 2.5 s without one
+  (the encoder counts pictures, not time; the replay would otherwise lose its key frames).
 - **Auto = injection policy** (`hook_policy.rs`, decided once per arm; reference: OBS game capture). For a window
   target (Fullscreen, Specific window, Foreground) the hook is tried **first at any window size**, as OBS does for its
   specific-window and hotkey modes; WGC is the fallback (OBS has none). The hook is **not** injected when:
@@ -146,7 +150,8 @@ test apps stay in `target\release`).
 ### Capture targets (`latch-engine/src/targets.rs`)
 `capture_target` in config, settable over IPC and persisted. Hotkeys, tray, popup and `StartCapture` without a pid
 arm the configured target; an explicit pid still wins. Resolved when arming, not when configured: **a running
-capture keeps its source**, a new target applies at the next arm (the popup says so while capturing). No live switching.
+capture keeps its target**, a new one applies at the next arm (the popup says so while capturing). Only the source
+switch (below) changes what a running capture shows.
 
 | Mode | Behaviour |
 |---|---|
@@ -157,6 +162,22 @@ capture keeps its source**, a new target applies at the next arm (the popup says
 
 Latch refuses to capture itself (`latch*` executables, its own pid). `ListCaptureSources` returns monitors and
 windows for selectors.
+
+**Source switch (2026-12-27, `SwitchSource`, `source_switch`):** the running capture of a game changes between the game
+and one second source: the display the game is on (default), a chosen display or a program's largest window (not of the
+game's own process). A capture of a configured display cannot switch. Replay, recording, encoder, picture size and audio
+go on in the same file, with increasing timestamps (`session/stage.rs`). The new source takes over with its first picture
+and only then the old one stops; naming the source still shown cancels a waiting change. A new source that gives no
+picture within 5 s is given up with a notification. Going to the second source releases the game's hook; going back
+attaches it again as chosen at the start, with WGC as fallback (after a lost hook only WGC), and waits while the game is
+minimised or draws nothing in the background. Each source has its own HDR to SDR conversion into the session's format; other shapes are fitted (s3). Only
+asked changes happen by default. `return_with_game` also returns when the game comes to the front, but only after another
+application was in front. The game closing ends the capture unless `keep_after_game` and the second source is shown; a
+closed second window (about 1 s without pictures) or a disconnected second display returns to the game. After the game has closed, every UI
+still names what is captured. The second source and both options apply at once.
+Real game (Valheim D3D11, 4K, Windows in HDR, 2026-12-27): two changes each way during a recording, display after 0.1-0.2 s, game after 1.1-1.2 s (the old
+source is shown until then); recording and replay valid, largest gap 50 ms, same colours. No cost while the game is shown; the display costs more.
+Script: `tools\switch-check.ps1` (all three kinds of second source, both options, closing windows and games). Not tested: a Vulkan game, a minimised real game.
 **Automatic capture (2026-12-23, `auto_capture.rs`, on by default since 2026-12-26):** after a foreground change up to five checks (1 to
 30 s; a game becomes fullscreen and loads its graphics API late), then nothing: no polling. Arms through the normal
 `StartCapture` and injection policy when the application in front covers its monitor, is not excluded or on
@@ -188,24 +209,27 @@ lookahead, B-frames) and x264 medium score within ~0.3 dB: the content is **bitr
 Colour tags are written by the muxer: BT.709 limited for SDR files (container only; the bitstream has none), BT.2020 PQ for HDR.
 Open decision: resolution-dependent default bitrate (suggested 40-50 Mbps at 4K).
 
-### Capture-to-encode pipeline (audited 2026-12-22 against the code)
+### Capture-to-encode pipeline (audited 2026-12-22, again with HDR 2026-12-27, against the code)
 One D3D11 device + its immediate context on the NVIDIA adapter per session (`gpu.rs` `D3d11::new_nvidia`, feature level
 11.0, BGRA support, no debug/multithread flags). The same device is the WGC frame-pool device, the hook-consumer device,
-the video-processor device and the NVENC session device (`NV_ENC_DEVICE_TYPE_DIRECTX`). There is no second device, no
-deferred context and no `ID3D11Multithread` protection, because the context is only ever used by one thread at a time:
-the session thread (hook path) or the WGC `FrameArrived` callback behind `Mutex<Video>` (WGC path); the WGC session
-thread only sleeps/checks the window.
+the video-processor device and the NVENC session device (`NV_ENC_DEVICE_TYPE_DIRECTX`). There is no second device for the pictures that are recorded
+(the comparison that tells HDR10 from 10-bit SDR opens one for one picture, "HDR to SDR" below) and no deferred context. Frames and encoding go one at a time through `Mutex<Video>`, from the session thread (hook) or the
+WGC `FrameArrived` callback. A source switch (s2) opens the new source on a thread of its own, so `ID3D11Multithread`
+protection is switched on from the first one on.
 
 | Stage | Where / API | Copy or conversion | Classification |
 |---|---|---|---|
 | Game back buffer -> shared slot | game process, hook DLL, game's device/context; 2-slot keyed-mutex ring; copy before `Present`, mutex calls and `Flush` after it | GPU copy (resolve if MSAA, sRGB->UNORM view mapping) | required; **settled** (order since 2026-12-26) |
 | Shared slot -> engine-owned BGRA texture | engine, `hook_capture.rs` `CopyResource` while holding the keyed mutex (`AcquireSync` timeout 0), then `ReleaseSync` + `Flush` | GPU copy, same adapter | required by the handoff (frees the game's slot at once); experiment e5 (skip this copy) measured no meaningful gain, **settled** |
-| WGC frame | WGC free-threaded frame pool on the session device (2 buffers) | none: the WGC surface goes straight to conversion | optimal |
-| BGRA -> NV12 (+ scale if source size != encoder size) | `convert.rs` `ID3D11VideoProcessor` `VideoProcessorBlt` into the NVENC input slot; input RGB full range, output BT.709 limited | one GPU conversion pass, written directly into the registered NVENC surface | optimal in pass count; creates two processor views per frame (small CPU cost, cacheable) |
+| WGC frame | WGC free-threaded frame pool on the session device (2 buffers) | none by Latch: the WGC surface goes straight to conversion; Windows has copied every composed picture into it, also those above 60 a second, which Latch closes unused | the copy is Windows' and costs a little over half of what display capture costs the game; desktop duplication costs more |
+| FP16 or HDR10 -> BGRA (only HDR) | `hdr.rs`, one draw into an own BGRA8 texture | one more full-size GPU pass | its cost is not measurable in a game |
+| BGRA -> NV12 (+ scale if source size != encoder size) | `convert.rs` `ID3D11VideoProcessor` `VideoProcessorBlt` into the NVENC input slot; input RGB full range, output BT.709 limited | one GPU conversion pass, written directly into the registered NVENC surface | optimal for 8-bit input; views are cached |
 | NV12 -> NVENC | 4 NV12 `D3D11_BIND_RENDER_TARGET` textures registered once (`nvEncRegisterResource`), mapped per frame (`nvEncMapInputResource`), unmapped on completion | none (GPU-resident input) | optimal (SDK's recommended externally-allocated-resource path) |
 | Bitstream -> CPU | `nvEncLockBitstream` after the completion event, copied into a `Vec` for the replay ring/writer | encoded data only (~40 KB/frame at 20 Mbps) | required |
 
-No raw frame ever goes to the CPU in production (`diag.rs` readbacks are diagnostic, env-gated). Per-frame `stats::mark`
+HDR files use P010 surfaces and two draws of `p010.rs` instead of the video processor. NVENC always gets a converted texture, never the captured one: no CPU readback, but not zero-copy.
+Raw pixels reach the CPU only for screenshots and in `hdr.rs` `sample`: 32 rows of a 10-bit hook frame on an HDR display, every 2 s until it is known whether it is HDR10 (a game that stays dark goes on being asked);
+its `Map` waits for the graphics card. Never for FP16 or WGC frames that are recorded. (`diag.rs` readbacks are diagnostic, env-gated.) Per-frame `stats::mark`
 is a no-op unless `LATCH_STATS` is set.
 
 **NVENC mode (async, per SDK 13.1 section 6.1):** `enableEncodeAsync = 1`; `RING = 4` slots, each = NV12 texture +
@@ -239,7 +263,8 @@ equivalent fallback is capture-level (hook -> WGC, both GPU-resident on the NVID
 running on another adapter). Latch has no CPU-upload encoder path and does not need one for its inputs.
 **Encoder reliability (2026-12-22):** the encoder size comes from `nvEncGetEncodeCaps` WIDTH_MAX/HEIGHT_MAX for the format
 on the actual GPU; a larger capture is downscaled by the video processor to the largest even, aspect-preserving size
-(logged once; MKV metadata uses the encoder size). Test override `LATCH_TEST_MAX_ENCODE_WIDTH`. NV12 slots and the
+(logged once; MKV metadata uses the encoder size). The picture size then stays for the whole session: a source of
+another shape (source switch, s2, or a game that changes shape) is fitted into it with black bars. Test override `LATCH_TEST_MAX_ENCODE_WIDTH`. NV12 slots and the
 hook-owned BGRA texture have `DXGI_RESOURCE_PRIORITY_MAXIMUM`. Video-processor views are cached per texture (4 outputs,
 <= 3 inputs; dropped with the converter). Finished NVENC packets are also collected (non-blocking) when no frame arrives:
 on a hook `next_frame` timeout (50 ms) and in the WGC 100 ms loop, so an idle source's tail reaches saves/stops.
@@ -337,10 +362,11 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   Keys: `output_directory`, `recording_includes_replay`, `notifications`, `overlay_notifications`, `notification_types{capture,replay,replay_saved,recording,screenshot,problems}`, `notification_position`, `notification_seconds`,
   `overlay_sidebar`, `sidebar_side` (`left`, `right`), `sidebar_monitor{mode,name}`,
   `vulkan_layer`, `auto_capture`, `auto_capture_ignore`, `storage_limit_gb`, `bitrate_mbps`, `video_codec`, `capture_target`, `game_profiles[]` (s2; at most 100, one per program),
+  `source_switch{second{mode,name,exe},return_with_game,keep_after_game}` (s2; `mode` is `game_display`, `display` with `name` or `window` with `exe`; both switches off by default),
   `replay{mode,duration_seconds,memory_bytes}`, `audio{system,microphone,system_device,microphone_device,microphone_mode,tracks}`,
   `export_audio` (`ask`, `merge`, `separate`; used by the app only), `start_engine_with_app` and `check_for_updates` (used by the app only),
-  `hotkeys{save_replay,toggle_recording,toggle_replay,toggle_sidebar,screenshot,push_to_talk}`. Unknown/missing keys use defaults.
-- The app's own state: `%APPDATA%\Latch\app.json`; a favourite is marked in the file itself; a project is `<recording>.mkv.latch` beside its recording (all s8).
+  `hotkeys{save_replay,toggle_recording,toggle_replay,toggle_sidebar,screenshot,push_to_talk,open_popup,switch_source}` (only `open_popup` and `switch_source` may be empty = no shortcut, their default). Unknown/missing keys use defaults.
+- The app's own state: `%APPDATA%\Latch\app.json`; a favourite is marked in the file itself; a project is `<recording>.mkv.latch` beside its recording; contacts for sharing are in `%APPDATA%\Latch\share.json` (all s8).
 - Engine log (only with `--background`): `%APPDATA%\Latch\engine.log`.
 - Start with Windows: HKCU `Run` value `Latch` = `"<engine exe>" --background`, written via `reg.exe`
   (shortcut: swap for the registry API if startup handling grows). State is cached in the engine; toggle via IPC
@@ -358,32 +384,37 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
 - Envelope `{version, id, command}` / `{version, id, ok, status, error, sources}`; `version` is 1 and checked.
 - Commands: `StartCapture{pid,backend}`, `StopCapture`, `SaveReplay`, `StartRecording{include_replay}`,
   `StopRecording`, `TakeScreenshot`, `SetReplayEnabled{enabled}`, `AddMarker{label}`, `SetCaptureTarget{target}`,
-  `ListCaptureSources`, `ListAudioDevices`, `SetAutostart{enabled}`, `QueryStatus`, `Shutdown`.
+  `ListCaptureSources`, `ListAudioDevices`, `SetAutostart{enabled}`, `QueryStatus`, `Shutdown`, `SwitchSource{second}` (answered
+  at once; the change follows with the new source's first picture).
 - `EngineStatus`: capturing, recording (+`recording_seconds`), replay_enabled, retained_seconds, replay_bytes,
   encoded_frames, dropped_capture_frames, save_in_progress, capture_backend, executable, capture_target, autostart,
-  audio[] (source, device, connected, peak, silent_seconds), last_error (real problems only; notes go to the log).
+  audio[] (source, device, connected, peak, silent_seconds), last_error (real problems only; notes go to the log),
+  last_saved (path of the last replay, recording or screenshot since the engine started; the file may be gone),
+  can_switch_source, second_source (its label while it is captured instead of the game), switching_source (a change waits).
 - **Config IPC (2026-12-22):** `GetConfig` returns the engine's settings in `ControlResponse.config`; `SetConfig
   {config}` validates (invalid -> error, nothing changed), saves config.json, stores and applies: notification flags at
   once; hotkeys and `overlay_sidebar` re-registered live on the hotkey thread (combinations that fail to register are
   listed in `ControlResponse.restart_required`); `vulkan_layer` always needs a restart; capture/encode/replay/audio/
-  output settings apply at the next arm. Clients must edit a fresh `GetConfig` copy. Script-tested (`tools\config-check.ps1`).
+  output settings apply at the next arm (the source switch's at once). Clients must edit a fresh `GetConfig` copy. Script-tested (`tools\config-check.ps1`).
 - **Push channel (2026-12-22):** `<control pipe>-events` (`latch-shared/src/events.rs` defines the wire types; engine
   `events.rs` serves). Client writes one `Subscribe {version, topics}` line, then reads `EventMessage` JSON lines:
   `status` (snapshot on subscribe, then on change; fast-changing counters at most 1 Hz, UIs extrapolate clocks),
   `notification` (typed `NotificationKind`, raised wherever the tray notifies), `meters` (levels, s5). Many subscribers; each has a bounded queue + writer thread, a slow/dead one is dropped, the engine never
   blocks. Client helper `latch_shared::subscribe`. The popup now subscribes instead of polling (sources still fetched once
   on open; reconnects at most once a second while open). Script-tested (`tools\events-check.ps1`, 8 checks, isolated).
-- CLI (`latch-engine.exe --…`): `--serve --background --arm --disarm --start --save --replay --stop --status --target
+- CLI (`latch-engine.exe --…`): `--serve --background --arm --disarm --start --save --replay --stop --switch --status --target
   --sources --autostart --audio-*` plus spikes/diagnostics (see `--help`).
 
 ## 8. Control surfaces (current)
 - **Hotkeys** (global, registered on the engine's hotkey thread; unavailable ones are logged and skipped):
   the keys of ShadowPlay: save replay `Alt+F10`, toggle recording `Alt+F9`, arm / toggle replay
   `Alt+Shift+F10`, screenshot `Alt+F1`. The NVIDIA overlay owns them while it is on: a notification at the engine's start names the ones
-  that are taken, and the app offers a Ctrl+Alt preset (`Hotkeys::ctrl_alt`). Requests run on worker threads so a slow arm never blocks the tray.
+  that are taken, and the app offers a Ctrl+Alt preset (`Hotkeys::ctrl_alt`). `open_popup` (none by default, so that it takes no keys from games)
+  opens the tray popup at the icon and closes an open one; Delete or Backspace removes it in the app and the sidebar. Requests run on worker threads so a slow arm never blocks the tray.
+  `switch_source` (none by default) switches the source (s2) and is removed the same way.
 - **Tray icon** (engine, same thread's message loop): the app's mark (ring with an arrow head) drawn at the size of the taskbar's
   scaling: grey without a dot = not armed or replay off, green with a small dot = replay armed, red with a large dot =
-  recording; tooltip `game · replay M:SS buffered · recording`; re-added if Explorer restarts; a 2 s timer polls status
+  recording; tooltip `game · replay M:SS buffered · recording`; re-added if Explorer restarts; a 2 s timer (1 s while the source can switch) polls status
   (this also lets the engine reap ended sessions). Click opens the popup; the native menu is only a fallback when
   `latch-popup.exe` is missing.
 - **Tray popup** (`latch-popup`): engine spawns it with the icon's rectangle (`Shell_NotifyIconGetRect`, cursor
@@ -395,13 +426,11 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   foreground change once it has had focus (WinEvent hook, no polling). Software renderer (no GPU context); subscribes to
   status events **only while open** (push channel, s7). Content: state card (program, replay or recording time, backend) with Save
   replay, Record, Start / Stop capture; Instant replay and Start with Windows as switches; capture-target selector (four modes, window
-  and display pickers, unavailable targets shown with a warning); Open Latch (starts `latch.exe` next to it), Exit. Says when it is
-  connecting, when no engine runs (Start engine) and when that failed. No audio meters. 320x480 logical px, worked out from the target
+  and display pickers, unavailable targets shown with a warning); the last saved file with Show in folder; a note on what the captured game's profile overrides; Open Latch (starts `latch.exe` next to it), Exit. Says when it is
+  connecting, when no engine runs (Start engine) and when that failed. No audio meters. 320x630 logical px, worked out from the target
   monitor's scaling because it is anchored to a screen edge; on a shorter monitor it is as high as fits and its cards scroll.
-  **Known issue: Esc from the overflow flyout.** Opened from the overflow, Esc does nothing until the popup
-  has been clicked (packaged build); from the taskbar Esc works. A probe found the popup's thread
-  had no active/focus window after the `AttachThreadInput` focus hand-off and added `SetActiveWindow`/`SetFocus`; the
-  probe then passed, but the packaged build still shows the problem, so the probe did not reproduce the real click path.
+  While the capture can switch its source (s2), the state card has a button for it and names what is captured instead.
+  It takes the focus the way the sidebar does, also from the overflow flyout (Esc works there; script with real clicks, 2026-12-27).
   **Windows limitation:** the overflow flyout dismisses itself when it loses activation and the pointer is not over it;
   no supported API keeps it open, and Latch does not manipulate the shell. Pinning the icon to the taskbar avoids both.
 - **Look and controls (2026-12-24, `latch-shared/ui`):** `theme.slint` holds every colour, text size and spacing, `icons.slint` line
@@ -421,7 +450,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   - *Main sidebar* (`navigation.slint`): Library and Settings (which reopens the last settings page), then two cards. It collapses to icons only, and is so by itself
     without the button while the window has no room for it open (186 px, 210 px in the roomy size, whose larger text needs it). *Storage card:* the size of all library files, and what is left of the drive or, with a
     storage limit, of the limit (the bar then shows what the limit counts and warns above 90 %); collapsed, only a small bar or ring (Appearance, `storage_ring`) with the same shares; a click opens General. *State card:* the captured program (or Display) with
-    replay length or recording time, and the buttons Start (no engine), Start capture, or Save replay and Record / Stop recording.
+    replay length or recording time, and the buttons Start (no engine), Start capture, or Save replay and Record / Stop recording, plus the source switch (s2) while possible.
   - *Small windows and states (2026-12-25):* the smallest window is 840x400 (780x400 compact), so that it fits a 1280x720 screen at 150 %. A missing or unreadable library folder, an engine that does not start,
     a file without a picture and searches without a match say so and offer the next step. Tab stays inside an open dialog; the focus goes back to the window when its control goes away.
     `look_test.rs` draws all pages at these sizes and at scales 1 to 3 without a window and walks them with Tab; `LATCH_LOOK=<folder>` saves pictures.
@@ -438,7 +467,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
       exports; not in Captures); none in Edits and Screenshots. The view is remembered; folder, filter and order are not.
       Search (Ctrl+F) needs every word in the name or the game; a second filter chooses one game. Both start anew with another folder.
     - *Selecting* (`selection.rs`): Ctrl+click toggles, Shift+click takes a range, Ctrl+A all shown; the next plain click anywhere or Esc only ends it. The Select button ticks files instead
-      until Done or Esc, and ticks stay through a search. A bar (and the menu of a selected file) offers Favourite, Export and Delete for all. Export writes each whole video to an MP4 of its
+      until Done or Esc, and ticks stay through a search. A bar (and the menu of a selected file) offers Favourite, Export and Delete for all, the menu Share too. Export writes each whole video to an MP4 of its
       own with an optional size limit; a file that fails does not stop the others.
     - *Hover preview* (`preview.rs`): after 350 ms on a tile, twelve key pictures spread over the file, two per second, decoded once and shown three times, then it ends. No sound, one
       low-priority thread. The file is opened so that it can still be renamed or deleted and does not count as in use.
@@ -448,7 +477,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
     - *Rename* (F2) never replaces a file. The name Latch gave is kept in an NTFS stream `latch.name` (`latch-shared/src/original.rs`), so type, time and the link to clips stay. The storage
       limit goes by the present name: a renamed recording is neither counted nor deleted.
     - *Info* (Alt+Enter, `details.rs`): read from the file's headers with FFmpeg when asked. Arrow keys, Home and End move between files; the row scrolls into view.
-    - A click (or Enter) opens the player, a screenshot the default app. Right-click: Play, Edit (E), Export (X), Open the recording (of a clip), Favourite (F), Rename, Show in folder, Info, Delete (Del); the keys act on the
+    - A click (or Enter) opens the player, a screenshot the default app. Right-click: Play, Edit (E), Export (X), Share... (S), Open the recording (of a clip), Favourite (F), Rename, Show in folder, Info, Delete (Del); the keys act on the
       file with the focus. A file in use offers only Show in folder. Delete asks, then moves the file to the Recycle Bin.
   - *Length and picture* come from the Windows shell (`PKEY_Media_Duration`, `IShellItemImageFactory`, cached by Windows), not from FFmpeg, on one background thread that
     takes the newest wish first. Only files that come into view ask. The previews are sized for the open main sidebar, so collapsing it does not change them. Pictures are made at their exact pixel size, again when it or the file changes, and kept for
@@ -519,7 +548,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
     Renaming a recording in the app takes the project along. Deleting one says that it has a project; the project stays, shows "Recording missing" and works again when the file is back. The storage limit neither counts nor
     deletes a recording with a project.
   - *Export panel (2026-12-23, `export.slint`, `plan.rs`):* in the side panel while editing: list of parts, how they are saved, format (MP4, or MKV as recorded), size limit, picture size, audio tracks,
-    file name, expected result, progress and Show in folder. Clips have a name each and the same settings or own ones per part (those of the selected part are shown). `plan.rs` makes the
+    file name, expected result, progress, and after saving Show in folder and Share. Clips have a name each and the same settings or own ones per part (those of the selected part are shown). `plan.rs` makes the
     list of files from these choices; it has no UI. A name that is taken or not allowed is refused before starting; if
     it is taken meanwhile, the file gets a number.
     **Expected result** (`Shrink::expect`): a copy's size comes from the places of its first and last picture in the file. Otherwise pieces
@@ -562,10 +591,20 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
     **During a capture** it is not throttled: next to an export that encodes 4K, a second 4K encode with settings like the
     engine's still ran at 115 fps (286 alone) and one paced at 60 fps kept up; compute load 4-10 %. Cards with one encoder
     should have about half of that (not tried). Not measured: the engine itself, and a game's frame rate.
+  - *Sharing (2026-12-28, `share.rs`, `clipboard.rs`; in the library and after an export, not in the popup or sidebar):* one dialog copies the files or hands them to a saved Discord contact.
+    Copy puts them on the clipboard as Explorer does (`CF_HDROP`). An MKV first becomes an MP4 (H.264, merged sound) by a normal export next to it, within the limit typed in the dialog (remembered,
+    default 20 MB); that file is used again while the app runs. MP4s and screenshots go as they are, neither checked against the limit nor encoded again, as whoever exported them chose the size; over 20 MiB
+    the dialog warns of Discord's limit: 20 MiB per file for users, bots and webhooks since 2026-09-03 (looked up 2026-12-28, [change log](https://docs.discord.com/developers/change-log),
+    [reference](https://docs.discord.com/developers/reference); more with Nitro and boosts, figures not confirmed on Discord's pages).
+    A contact is a chat link or a webhook link. For a chat (friend, group, channel) the files are copied and the chat is opened for the user to paste (`discord://-/channels/...`, a form Discord
+    does not document; the web page if no program takes `discord:`). A webhook (made with Manage Webhooks) gets the files directly, posted under the webhook's name, with the export's progress and Cancel.
+    Contacts and limit are the app's own (`share.json`, s6), last used first; webhook links are encrypted for the Windows user (DPAPI), as anyone with one can post.
+    Nothing is sent unless the user presses it. Tests: `LATCH_SHARE_URL` replaces Discord's address, on `http://127.0.0.1:<port>/` only.
   - *Files in use:* a file is "in use" when Windows refuses DELETE access with full sharing. FFmpeg's writer does not
     share deletion, so a recording in progress cannot be deleted, and the engine needs no extra status field.
   - *Settings (rebuilt 2026-12-24, `settings.slint`, `settings.rs`):* pages Capture, Games, Audio, Shortcuts, Storage, Appearance and General in groups; cards with name and
     explanation left, control right (below it in narrow windows). Everything in `EngineConfig` except the replay mode, plus Start with Windows; disabled with a Start button without an engine.
+    - Capture has the second source and the two automatic returns of the source switch (s2), Shortcuts its key.
     - Every change is shown at once and handed to the engine through a queue, one after the other, each on a fresh `GetConfig` copy; if one is refused, the engine's settings are shown again.
     - Typed values are stored after 1 s without typing, on Enter, when the field loses the focus, and when the page or the window is left. The storage limit is only stored on Enter and dropped otherwise:
       a half-typed one could delete recordings. Wrong numbers are explained in the row and never sent.
@@ -576,7 +615,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
     - "Reset to defaults" at the end of a page (not on the list of games) sets only that page back, on a game's page its own settings, after a question; it is off while nothing differs. `reset_page` is the list of what belongs
       to a page: a new setting has to be added there (a unit test notices). "Ctrl+Alt preset" on Shortcuts sets keys that work beside the NVIDIA overlay, except push to talk. On Shortcuts both ask only if the user's own keys would be lost.
     - Script-tested (`tools\app-check.ps1`); the folder dialog, Show in folder, Open folder and Open in default app are not covered by the script (they open other windows).
-  - *Updates (2026-12-26, `update.rs`, `update_page.rs`; General page):* when the app opens (`check_for_updates`, on by default) or on "Check now" it reads the list of releases on GitHub over WinHTTP and offers
+  - *Updates (2026-12-26, `update.rs`, `update_page.rs`; General page):* when the app opens (`check_for_updates`, on by default) or on "Check now" it reads the list of releases on GitHub over WinHTTP (`http.rs`, also used by sharing; a request that sends something follows no redirect) and offers
     the highest version by semantic versioning; pre-releases only to a pre-release. Nothing is downloaded before a click. The installer goes to `%LOCALAPPDATA%\Latch\updates`, is checked against the size and SHA-256 that
     GitHub reports, and stays open without write sharing until it has started. It runs with `/UPDATE /D=<own folder>`: closes the app and the engine (a recording is saved), swaps the files, rolls back if anything fails, and starts both again.
     A file that is being exported blocks it. Copies without the `installed.txt` of the installer only get a link to the download page. Releases have no signature of their own. Tests: `LATCH_UPDATE_URL` names another list, on 127.0.0.1 only.
@@ -587,11 +626,18 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   focus; Esc, focus loss or the hotkey again exits the process, so nothing renders or subscribes while closed. View stack
   with back arrow. Main view: state card with Save replay, Record, Start / Stop capture (control IPC + status subscription); Instant replay;
   microphone mode (always on, push to talk, off); screenshot; Settings. Settings (via config IPC, fresh copy per edit): Capture (target), Quality and
-  replay (bitrate, replay length and memory, pre-roll), Audio (sources, device pickers, live levels, track layout), Shortcuts (key capture, Esc
-  cancels), Storage (folder), Notifications, General (side, monitor). Pages scroll when the screen is low (also PageUp, PageDown). Nothing is animated and an
+  replay (quality presets and format, stored at once; bitrate, replay length and memory; pre-roll), Audio (sources, device pickers, live levels, track layout), Shortcuts (key capture, Esc
+  cancels), Storage (folder, storage limit; a typed limit counts only once applied), Notifications, General (side, monitor). Pages scroll when the screen is low (also PageUp, PageDown). Nothing is animated and an
   unchanged status draws nothing. Focus: the key scope is
   re-focused on every page change and shortcut capture; if another window takes focus within 750 ms of the sidebar
-  activating (a late activation or a game reclaiming focus) it takes focus back once, otherwise focus loss closes it.
+  activating (a late activation or a game reclaiming focus) and no mouse button was pressed, it takes focus back once, otherwise focus loss closes it.
+  Closed with Esc, its button or the hotkey while it is in front, it gives the focus back to the window that had it (`give_focus_back`), and it frees a
+  pointer the game holds when it gets the focus (`ClipCursor`).
+  **The game must lose the focus once and cleanly**, or it keeps the mouse, or comes back without it: the window is shown without focus (`with_active(false)`), then
+  `take_focus` asks for the foreground and, when Windows refuses because the mouse has moved since the hotkey, sends an empty mouse input first (retried every 30 ms, for up to
+  2 s; it closes instead if the user has gone to another window). No `AttachThreadInput`. Real game: Valheim. Expected to fail with a moving mouse over a game that runs as administrator (untested). While a captured game's profile overrides general settings, Audio, Quality and
+  replay and, for the microphone, the main view say which (`overrides_note` in `view.rs`; the popup too).
+  The source switch (s2) is a button on the main view; the second source and its two options are settings.
   Taking focus can minimise **exclusive**-fullscreen games. `latch-overlay/tests/sidebar.rs` draws all pages without a window and with
   `LATCH_SIDEBAR=<folder>` saves pictures. Script-tested (`tools\sidebar-check.ps1`); **not benchmarked in a game**, input/FPS impact unmeasured.
 - **Overlay notification (on by default since 2026-12-22, after the benchmark):** `overlay.rs`. Two separate
@@ -605,7 +651,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   hidden after `notification_seconds` (1 to 15, default 3),
   drawn only when shown. Colours of the chosen theme, copied from `theme.slint`; a mark at the left tells the kind (red recording, green on or saved, amber
   error, blue other); long text wraps to three lines. When on it replaces the balloon. Benchmark hooks: env `LATCH_OVERLAY_NOTIFICATIONS`,
-  `LATCH_OVERLAY_DEMO`.
+  `LATCH_OVERLAY_DEMO`. A source switch (s2) names what is captured now.
 - **Icon and program names:** `latch-shared/build/resources.rs` gives every program the app icon and a version resource, so Task Manager
   shows "Latch", "Latch Engine", "Latch Tray Menu" and "Latch Sidebar". It writes the `.res` file itself: no crate and no resource compiler.
   The icon is drawn by `tools\make-icon.py`.

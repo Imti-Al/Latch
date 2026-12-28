@@ -180,6 +180,12 @@ export global Settings {
     in property <[string]> sidebar-monitors;
     in-out property <int> sidebar-monitor;
     callback pick-sidebar-monitor(int);
+    in property <[string]> second-sources;
+    in-out property <int> second-source;
+    in property <string> second-warning;
+    in property <bool> return-with-game;
+    in property <bool> keep-after-game;
+    callback pick-second-source(int);
     callback set-autostart(bool);
 }
 
@@ -312,7 +318,7 @@ component KeyButton inherits Press {
     in property <int> shortcut;
     in property <string> name;
     property <bool> waiting: Settings.capturing == root.shortcut;
-    text: root.waiting ? "Press keys..." : Settings.hotkeys[root.shortcut - 1];
+    text: root.waiting ? "Press keys..." : Settings.hotkeys[root.shortcut - 1] == "" ? "None" : Settings.hotkeys[root.shortcut - 1];
     accessible-label: root.name + ": " + root.text;
     enabled: Settings.editable;
     height: Theme.chip;
@@ -344,7 +350,7 @@ component KeyRow inherits Row {
     VerticalLayout {
         spacing: 3px;
         HorizontalLayout { alignment: end; KeyButton { shortcut: root.shortcut; name: root.name; } }
-        if root.waiting: Note { text: "Esc cancels"; horizontal-alignment: right; }
+        if root.waiting: Note { text: root.shortcut >= 7 ? "Esc cancels, Delete removes" : "Esc cancels"; horizontal-alignment: right; }
     }
 }
 
@@ -534,6 +540,27 @@ component CapturePage inherits Page {
             }
         }
         Foot { text: "Changes of the source, the quality and the replay apply the next time capture starts."; }
+    }
+    Card {
+        Heading { text: "Switch source"; }
+        Row {
+            first: true;
+            name: "Second source";
+            explanation: "What a running capture can change to. A display shows everything on it, also messages.";
+            warning: Settings.second-warning;
+            broad: true;
+            Dropdown {
+                width: 310px;
+                model: Settings.second-sources;
+                current-index <=> Settings.second-source;
+                enabled: Settings.editable;
+                accessible-label: "Second source";
+                selected(value) => { Settings.pick-second-source(self.current-index); }
+            }
+        }
+        SwitchRow { flag: 17; name: "Return when the game is in front"; explanation: "Goes back to the game by itself."; checked: Settings.return-with-game; }
+        SwitchRow { flag: 18; name: "Keep capturing after the game closes"; explanation: "Off, the capture ends with the game. On, no other game is captured by itself meanwhile."; checked: Settings.keep-after-game; }
+        Foot { text: "Switch with the button below Record or with a shortcut."; }
     }
     Card {
         Heading { text: "Vulkan games"; }
@@ -749,6 +776,8 @@ component ShortcutsPage inherits Page {
         KeyRow { shortcut: 3; name: "Instant replay on or off"; explanation: "Also starts capture if it is not running."; }
         KeyRow { shortcut: 5; name: "Screenshot"; }
         KeyRow { shortcut: 4; name: "Open the sidebar in a game"; explanation: Settings.overlay-sidebar ? "" : "The sidebar is off (see General)."; }
+        KeyRow { shortcut: 7; name: "Open the tray menu"; explanation: "The same as a click on the icon near the clock."; }
+        KeyRow { shortcut: 8; name: "Switch source"; explanation: "Between the game and the second source (see Capture)."; }
         KeyRow { shortcut: 6; name: "Push to talk (hold)"; explanation: Settings.microphone-mode == 1 ? "A single key or mouse button works." : "Used when the microphone is set to Push to talk."; }
         Foot { text: "Click a shortcut, then press the new keys. It works everywhere at once."; }
     }

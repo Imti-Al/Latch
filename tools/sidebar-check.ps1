@@ -119,6 +119,8 @@ function docked-at([string]$side, [int]$after = 0) {
     $left = if ($side -eq 'left') { $mi.monitor.L } else { $mi.monitor.R - $width }
     return $monitorOk -and $r.L -eq $left -and $r.R -eq ($left + $width) -and $r.T -eq $mi.monitor.T -and $r.B -eq $mi.monitor.B
 }
+# How often a sidebar of this engine reported that it gave the foreground back.
+function focus-returns { @(Get-Content $script:engineLog -ErrorAction SilentlyContinue | Where-Object { $_ -eq 'sidebar: focus given back' }).Count }
 function physical-rect($h) {
     if ($script:sidebarActual) { return $script:sidebarActual }
     return New-Object SB.W+RECT
@@ -313,6 +315,9 @@ try {
     check 'Quality and replay entry can be activated' (click-ui $h 'Quality and replay')
     $videoReady = wait-for { $h = sidebar-window; ui-button-ready $h 'Apply quality and replay' } 5
     check 'Quality and replay loads a fresh editable config' $videoReady
+    check 'a quality preset is stored at once' ((click-ui $h 'Quality preset: High') -and (wait-for { try { (get-config).bitrate_mbps -eq 50 } catch { $false } } 5))
+    check 'the format is stored at once' ((wait-for { $h = sidebar-window; ui-button-ready $h 'Format: HEVC' } 5) -and (click-ui $h 'Format: HEVC') -and (wait-for { try { (get-config).video_codec -eq 'hevc' } catch { $false } } 5))
+    check 'the fields are editable again' (wait-for { $h = sidebar-window; ui-button-ready $h 'Apply quality and replay' } 5)
     check 'bitrate field accepts an edit' (set-ui-value $h 'Bitrate in Mbps' '37')
     check 'Apply can be activated' (click-ui $h 'Apply quality and replay')
     $videoSaved = wait-for { try { (get-config).bitrate_mbps -eq 37 } catch { $false } } 5
@@ -389,6 +394,18 @@ try {
     check 'Shortcuts back arrow can be activated' (click-ui $h 'Back')
     check 'back returns from Shortcuts to Settings' (wait-for { $h = sidebar-window; (ui-has $h 'Quality and replay') -and (ui-has $h 'Storage') } 5)
 
+    check 'Storage entry can be activated' (click-ui $h 'Storage')
+    check 'Storage view opens with an editable limit' (wait-for { $h = sidebar-window; ui-button-ready $h 'Apply storage limit' } 5)
+    check 'storage limit field accepts an edit' (set-ui-value $h 'Storage limit in GB' '500')
+    Start-Sleep -Milliseconds 700
+    check 'a typed limit is not stored before Apply' ((get-config).storage_limit_gb -eq 0)
+    check 'the limit can be applied' (click-ui $h 'Apply storage limit')
+    check 'the applied limit reaches the engine' (wait-for { try { (get-config).storage_limit_gb -eq 500 } catch { $false } } 5)
+    dump-ui $h 'storage'
+    check 'storage settings screenshot saved' (shot $h 'storage')
+    check 'Storage back arrow can be activated' (click-ui $h 'Back')
+    check 'back returns from Storage to Settings' (wait-for { $h = sidebar-window; (ui-has $h 'Quality and replay') -and (ui-has $h 'General') } 5)
+
     check 'back arrow can be activated' (click-ui $h 'Back')
     $backToMain = wait-for { $h = sidebar-window; ui-has $h 'dx11_target' } 5
     if (-not $backToMain) { dump-ui $h 'after-back'; [void](shot $h 'after-back') }
@@ -396,6 +413,7 @@ try {
 
     press-esc
     check 'Esc closes the sidebar process' (wait-sidebar $false)
+    check 'Esc gives the focus back to the window that had it' ((wait-for { [SB.W]::GetForegroundWindow() -eq $foreground } 5) -and (focus-returns) -eq 1) "foreground=$([SB.W]::GetForegroundWindow()) expected=$foreground logged=$(focus-returns)"
     $afterEsc = send @('--status')
     check 'engine is still capturing after Esc' ($afterEsc.ok -and $afterEsc.status.capturing -and $afterEsc.status.executable -eq 'dx11_target')
 
@@ -432,9 +450,33 @@ try {
     # Past the sidebar's 750 ms reclaim window (it takes focus back once from a late activation).
     Start-Sleep -Milliseconds 1000
     $shell = [SB.W]::FindWindowW('Shell_TrayWnd', [NullString]::Value)
+    $returns = focus-returns
     $focusAccepted = [SB.W]::SetForegroundWindow($shell)
     $closedOnFocusLoss = wait-sidebar $false
     check 'foreground loss closes the sidebar' ($focusAccepted -and $closedOnFocusLoss) "accepted=$focusAccepted children=$(@(sidebar-ids).Count) foreground=$([SB.W]::GetForegroundWindow()) shell=$shell"
+    check 'a window chosen by the user keeps the focus' ((focus-returns) -eq $returns)
+    # A moving mouse ends the engine's permission to put the sidebar in front. Focus that comes and goes
+    # leaves a game with the pointer, or without it afterwards (Valheim).
+    $behind = 0; $lost = 0
+    foreach ($i in 1..5) {
+        Start-Sleep -Milliseconds 300
+        press-sidebar-hotkey
+        $had = $false; $left = $false; $clock = [Diagnostics.Stopwatch]::StartNew(); $step = 0
+        while ($clock.ElapsedMilliseconds -lt 900) {
+            if (++$step % 8 -eq 0) { [SB.W]::mouse_event(1, $(if ($step % 16) { 3 } else { [uint32]::MaxValue - 2 }), 0, 0, [UIntPtr]::Zero) }
+            $native = [SB.W]::FindWindowW([NullString]::Value, 'Latch Sidebar')
+            $front = $native -ne [IntPtr]::Zero -and [SB.W]::GetForegroundWindow() -eq $native
+            if ($had -and -not $front) { $left = $true }
+            $had = $had -or $front
+            [Threading.Thread]::Sleep(1)
+        }
+        if ($left) { $lost++ }
+        if (-not $front) { $behind++ }
+        press-sidebar-hotkey
+        [void](wait-sidebar $false)
+    }
+    check 'it opens with focus while the mouse moves' ($behind -eq 0) "without focus: $behind of 5"
+    check 'it takes the focus once and keeps it' ($lost -eq 0) "lost it while opening: $lost of 5"
     $afterClose = send @('--status')
     check 'engine capture survives every sidebar close path' ($afterClose.ok -and $afterClose.status.capturing)
 

@@ -1,6 +1,6 @@
 // Questions and information over the library: details of a file, a new name, exporting several files.
 import { ScrollView } from "std-widgets.slint";
-import { Button, Chips, Note, TextField } from "../../latch-shared/ui/controls.slint";
+import { Button, Chips, IconButton, ListRow, Note, TextField } from "../../latch-shared/ui/controls.slint";
 import { Icons } from "../../latch-shared/ui/icons.slint";
 import { Theme } from "../../latch-shared/ui/theme.slint";
 import { Library } from "library.slint";
@@ -41,7 +41,7 @@ component Title inherits Text {
     font-weight: 600;
 }
 
-/// `Library.dialog`: 1 info, 2 rename, 3 export.
+/// `Library.dialog`: 1 info, 2 rename, 3 export, 4 share.
 export component LibraryDialogs inherits Rectangle {
     /// Whether an export has to ask about several audio tracks, and the answer.
     in property <bool> ask-tracks;
@@ -157,5 +157,127 @@ export component LibraryDialogs inherits Rectangle {
             }
         }
         Around { reached => { size.focus(); } }
+    }
+
+    if Library.dialog == 4: Dialog {
+        title: Library.share-title;
+        content: share.preferred-height;
+        dismissed => { root.close(); }
+        Around { reached => { copy-now.focus(); } }
+        share := VerticalLayout {
+            // Counts up to give the keyboard to the first control, whichever that is.
+            property <int> first;
+            // Controls that had the keyboard go away with the fields.
+            property <bool> adding: Library.share-adding;
+            changed adding => { if (!self.adding) { copy-now.focus(); } }
+            padding: 16px;
+            spacing: 12px;
+            Title { text: Library.share-title; overflow: elide; min-width: 0px; }
+            body := ScrollView {
+                preferred-height: parts.preferred-height;
+                // The fields for a new contact are at the end.
+                function follow() { if (Library.share-adding) { self.content-y = min(0px, self.visible-height - self.content-height); } }
+                changed content-height => { self.follow(); }
+                changed visible-height => { self.follow(); }
+                parts := VerticalLayout {
+                    width: parent.visible-width;
+                    // Room for the focus rings, and beside the scroll bar.
+                    padding: 3px;
+                    padding-right: 12px;
+                    alignment: start;
+                    spacing: 10px;
+                    if Library.share-warning != "": Note { text: Library.share-warning; warn: true; }
+                    if Library.share-converts: HorizontalLayout {
+                        spacing: 12px;
+                        Text { text: "Largest size (MB)"; color: Theme.text; font-size: Theme.font; vertical-alignment: center; }
+                        TextField {
+                            property <int> asked: share.first;
+                            changed asked => { self.focus(); }
+                            text <=> Library.share-limit;
+                            placeholder-text: "No limit";
+                            accessible-label: "Largest size for sharing (MB)";
+                            edited => { Library.problem = ""; }
+                        }
+                    }
+                    if Library.share-converts: Note { text: "Recordings become an MP4 of at most this size. The originals stay as they are."; }
+                    Text { text: "Discord"; color: Theme.dim; font-size: Theme.small; }
+                    if Library.share-rows.length > 0: ScrollView {
+                        // Five rows, then they scroll.
+                        height: min(contacts.preferred-height, 5 * Theme.row + 14px);
+                        contacts := VerticalLayout {
+                            width: parent.visible-width;
+                            padding: 3px;
+                            padding-right: 12px;
+                            alignment: start;
+                            spacing: 2px;
+                            for row[index] in Library.share-rows: HorizontalLayout {
+                                spacing: 6px;
+                                ListRow {
+                                    horizontal-stretch: 1;
+                                    summon: index == 0 && !Library.share-converts ? share.first : 0;
+                                    text: row.name;
+                                    detail: row.direct ? "Sends at once" : "Opens the chat to paste";
+                                    clicked => { Library.share(index, Library.share-limit); }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    IconButton {
+                                        text: "Remove " + row.name;
+                                        icon: Icons.delete;
+                                        clicked => { copy-now.focus(); Library.remove-contact(index); }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if Library.share-rows.length == 0: Note { text: "Add a friend, group or channel to share there."; }
+                    if !Library.share-adding: HorizontalLayout {
+                        alignment: start;
+                        Button {
+                            summon: !Library.share-converts && Library.share-rows.length == 0 ? share.first : 0;
+                            text: "Add friend or channel";
+                            icon: Icons.plus;
+                            clicked => { Library.problem = ""; Library.share-adding = true; }
+                        }
+                    }
+                    if Library.share-adding: VerticalLayout {
+                        spacing: 8px;
+                        contact := TextField {
+                            property <int> asked: !Library.share-converts && Library.share-rows.length == 0 ? share.first : 0;
+                            changed asked => { self.focus(); }
+                            placeholder-text: "Name";
+                            accessible-label: "Name";
+                            edited => { Library.problem = ""; }
+                            init => { self.focus(); }
+                        }
+                        link := TextField {
+                            placeholder-text: "Discord link";
+                            accessible-label: "Discord link";
+                            edited => { Library.problem = ""; }
+                            accepted(text) => { Library.add-contact(contact.text, text); }
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            Button { text: "Add"; accessible-label: "Add contact"; clicked => { Library.add-contact(contact.text, link.text); } }
+                        }
+                        Note { text: "Friend or group: in the chat, right-click a message and choose Copy Message Link. Channel that gets clips directly: a webhook link, from Edit Channel, Integrations."; }
+                    }
+                }
+            }
+            if Library.problem != "": Note { text: Library.problem; warn: true; }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                Button { text: "Cancel"; clicked => { root.close(); } }
+                copy-now := Button {
+                    text: "Copy";
+                    accessible-label: "Copy for sharing";
+                    primary: true;
+                    clicked => { Library.share(-1, Library.share-limit); }
+                    init => { self.focus(); }
+                }
+            }
+        }
+        Around { reached => { share.first += 1; } }
     }
 }

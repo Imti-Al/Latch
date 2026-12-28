@@ -11,10 +11,12 @@ use latch_shared::{
     Appearance, AudioDeviceInfo, AudioTracks, CaptureSources, CaptureTarget, ControlCommand,
     ControlRequest, DeviceView, EngineConfig, EngineStatus, ExportAudio, GameProfile, Hotkeys,
     InterfaceSize, MIN_STORAGE_LIMIT_GB, MeterFeed, MeterLevel, MonitorInfo, NotificationGroup,
-    NotificationPosition, ProfileField, SidebarMonitor, SidebarMonitorView, SidebarSide,
-    VideoCodec, captured_hotkey, device_view, edit_config, fetch_audio_devices, fetch_config,
-    microphone_mode, parse_held_key, profile_choice, program_key, request, set_microphone_mode,
-    set_mixed_tracks, set_profile_choice, sidebar_monitor_view, source_level, target_view,
+    NotificationPosition, ProfileField, SecondSource, SidebarMonitor, SidebarMonitorView,
+    SidebarSide, VIDEO_CODECS, VideoCodec, captured_hotkey, clears_hotkey, device_view,
+    edit_config, fetch_audio_devices, fetch_config, format_warning, length_label, mebibytes,
+    memory_label, microphone_mode, parse_held_key, profile_choice, profile_summary, program_key,
+    request, second_source_view, set_microphone_mode, set_mixed_tracks, set_profile_choice,
+    sidebar_monitor_view, source_level, target_view,
 };
 use slint::{ComponentHandle, Global, Model, ModelRc, SharedString, Timer, TimerMode, Weak};
 
@@ -154,10 +156,6 @@ impl Field {
     }
 }
 
-fn mebibytes(bytes: u64) -> u32 {
-    u32::try_from(bytes >> 20).unwrap_or(u32::MAX)
-}
-
 fn profile_mut<'a>(
     config: &'a mut EngineConfig,
     game: Option<&str>,
@@ -210,6 +208,8 @@ struct State {
     sources: CaptureSources,
     /// The settings behind the entries of "Monitor of the sidebar" as they are shown.
     sidebar_monitors: Vec<SidebarMonitor>,
+    /// The same for "Second source".
+    second_sources: Vec<SecondSource>,
     /// The format of the running capture and whether it is in HDR, as the engine has told last.
     running_format: Option<(VideoCodec, bool)>,
     devices: Vec<AudioDeviceInfo>,
@@ -239,47 +239,6 @@ impl State {
     fn changing(&self) -> bool {
         self.storing.is_some() || self.jobs.iter().any(|job| matches!(job, Job::Change(_)))
     }
-}
-
-/// Order of the choices of Format on the Capture page.
-const VIDEO_CODECS: [VideoCodec; 3] = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
-
-/// Says what the running capture records, where that is not the chosen format.
-fn format_warning(
-    chosen: VideoCodec,
-    hdr_chosen: bool,
-    running: Option<(VideoCodec, bool)>,
-) -> String {
-    let Some((running, hdr)) = running else {
-        return String::new();
-    };
-    // H.264 has no HDR, so the engine takes HEVC for it. Without HDR now, the next capture may be of
-    // another game that has it.
-    let next = match chosen {
-        VideoCodec::H264 if hdr && hdr_chosen => VideoCodec::Hevc,
-        other => other,
-    };
-    let leaves_hdr = hdr && !hdr_chosen;
-    if next == running && !leaves_hdr {
-        return String::new();
-    }
-    // The engine falls back to H.264, in HDR to HEVC, on a card that cannot encode the chosen format.
-    let fallback = if hdr {
-        VideoCodec::Hevc
-    } else {
-        VideoCodec::H264
-    };
-    let unless = if running == fallback && next != running && !leaves_hdr {
-        ", if the graphics card can record it"
-    } else {
-        ""
-    };
-    format!(
-        "This capture records {}{}. {} applies to the next one{unless}.",
-        running.label(),
-        if hdr { " in HDR" } else { "" },
-        next.label()
-    )
 }
 
 fn show_format(page: &Settings) {
@@ -320,24 +279,6 @@ fn on_off(on: bool) -> &'static str {
     if on { "On" } else { "Off" }
 }
 
-/// "2 min 5 s"
-fn length_label(seconds: u32) -> String {
-    match (seconds / 60, seconds % 60) {
-        (0, seconds) => format!("{seconds} s"),
-        (1, 0) => "60 s".into(),
-        (minutes, 0) => format!("{minutes} min"),
-        (minutes, seconds) => format!("{minutes} min {seconds} s"),
-    }
-}
-
-fn memory_label(mebibytes: u32) -> String {
-    if mebibytes.is_multiple_of(1024) {
-        format!("{} GB", mebibytes / 1024)
-    } else {
-        format!("{mebibytes} MB")
-    }
-}
-
 fn megabytes_label(megabytes: f64) -> String {
     if megabytes < 1000.0 {
         return format!("{megabytes:.0} MB");
@@ -364,56 +305,12 @@ fn memory_need(config: &EngineConfig) -> (String, String) {
     (format!("about {}", megabytes_label(bytes / 1e6)), warning)
 }
 
-/// What a game does differently, in a line.
-fn summary(profile: &GameProfile) -> String {
-    let choice = |field, names: &[&'static str]| {
-        let choice = profile_choice(profile, field);
-        (choice > 0).then(|| names[choice as usize - 1].to_owned())
-    };
-    let parts = [
-        choice(
-            ProfileField::AutoCapture,
-            &["automatic replay on", "automatic replay off"],
-        ),
-        choice(ProfileField::Capture, &["Windows capture", "whole display"]),
-        profile.bitrate_mbps.map(|mbps| format!("{mbps} Mbps")),
-        profile
-            .replay_seconds
-            .map(|seconds| format!("replay {}", length_label(seconds))),
-        profile
-            .replay_memory_bytes
-            .map(|bytes| format!("limit {}", memory_label(mebibytes(bytes)))),
-        choice(
-            ProfileField::SystemAudio,
-            &["system sound on", "system sound off"],
-        ),
-        choice(
-            ProfileField::Microphone,
-            &[
-                "microphone always on",
-                "microphone push to talk",
-                "microphone off",
-            ],
-        ),
-        choice(
-            ProfileField::AudioTracks,
-            &["separate tracks", "one mixed track"],
-        ),
-    ];
-    let parts: Vec<String> = parts.into_iter().flatten().collect();
-    if parts.is_empty() {
-        "same as everywhere".into()
-    } else {
-        parts.join(", ")
-    }
-}
-
 fn game_row(profile: &GameProfile) -> GameRow {
     let exe = profile.exe.trim();
     GameRow {
         name: exe.strip_suffix(".exe").unwrap_or(exe).into(),
         exe: exe.into(),
-        detail: format!("{exe} · {}", summary(profile)).into(),
+        detail: format!("{exe} · {}", profile_summary(profile)).into(),
     }
 }
 
@@ -446,20 +343,27 @@ fn hotkey_mut(keys: &mut Hotkeys, index: usize) -> Option<&mut String> {
         &mut keys.toggle_sidebar,
         &mut keys.screenshot,
         &mut keys.push_to_talk,
+        &mut keys.open_popup,
+        &mut keys.switch_source,
     ]
     .into_iter()
     .nth(index)
 }
 
-const HOTKEY_NAMES: [&str; 6] = [
+const HOTKEY_NAMES: [&str; 8] = [
     "Save replay",
     "Start or stop recording",
     "Instant replay on or off",
     "Open the sidebar in a game",
     "Screenshot",
     "Push to talk (hold)",
+    "Open the tray menu",
+    "Switch source",
 ];
 const PUSH_TO_TALK: i32 = 6;
+/// These two may have no keys.
+const OPEN_POPUP: i32 = 7;
+const SWITCH_SOURCE: i32 = 8;
 
 /// Shortcuts with the same keys. That of the sidebar only counts while the sidebar is on.
 fn hotkey_warnings(keys: &[String], sidebar: bool) -> Vec<String> {
@@ -500,6 +404,9 @@ fn pressed_keys(
             _ => Err("Only push to talk can be a mouse button."),
         };
     }
+    if [OPEN_POPUP, SWITCH_SOURCE].contains(&field) && clears_hotkey(text) {
+        return Ok(Some(String::new()));
+    }
     // Ctrl, Alt, Shift and the Windows keys on their own, as Slint reports them.
     let only_held = text.chars().all(|c| ('\u{10}'..='\u{18}').contains(&c));
     match captured_hotkey(text, control, alt, shift, meta, field == PUSH_TO_TALK) {
@@ -510,18 +417,23 @@ fn pressed_keys(
     }
 }
 
-/// The Ctrl+Alt shortcuts, with the push to talk key of `keys`.
+/// The Ctrl+Alt shortcuts, with the push to talk key of `keys` and those for the tray menu and the
+/// source switch.
 fn ctrl_alt_keys(keys: &Hotkeys) -> Hotkeys {
     Hotkeys {
         push_to_talk: keys.push_to_talk.clone(),
+        open_popup: keys.open_popup.clone(),
+        switch_source: keys.switch_source.clone(),
         ..Hotkeys::ctrl_alt()
     }
 }
 
-/// Whether the shortcuts, without push to talk, are neither the defaults nor the Ctrl+Alt ones.
+/// Whether the shortcuts that the Ctrl+Alt preset replaces are neither the defaults nor its own.
 fn own_shortcuts(keys: &Hotkeys) -> bool {
     let latch = Hotkeys {
         push_to_talk: keys.push_to_talk.clone(),
+        open_popup: keys.open_popup.clone(),
+        switch_source: keys.switch_source.clone(),
         ..Hotkeys::default()
     };
     *keys != latch && *keys != ctrl_alt_keys(keys)
@@ -529,7 +441,10 @@ fn own_shortcuts(keys: &Hotkeys) -> bool {
 
 /// Whether a reset of the shortcuts would lose keys the user has chosen.
 fn reset_loses_keys(keys: &Hotkeys) -> bool {
-    own_shortcuts(keys) || keys.push_to_talk != Hotkeys::default().push_to_talk
+    own_shortcuts(keys)
+        || keys.push_to_talk != Hotkeys::default().push_to_talk
+        || !keys.open_popup.is_empty()
+        || !keys.switch_source.is_empty()
 }
 
 /// Sets everything on a page back to the defaults, on the Games page that of the open `game`.
@@ -543,6 +458,7 @@ fn reset_page(config: &mut EngineConfig, page: i32, game: Option<&str>) -> Resul
             config.replay = default.replay;
             config.recording_includes_replay = default.recording_includes_replay;
             config.capture_target = default.capture_target;
+            config.source_switch = default.source_switch;
             config.auto_capture = default.auto_capture;
             config.auto_capture_ignore = default.auto_capture_ignore;
             config.vulkan_layer = default.vulkan_layer;
@@ -641,6 +557,9 @@ const INDEX: &[Entry] = &[
     entry(CAPTURE_PAGE, "What is captured", "Captured window or display", "", "target program monitor screen").named("Window or display"),
     entry(CAPTURE_PAGE, "What is captured", "Turn on replay when a game starts", "Starts for fullscreen games. Browsers, launchers and video players are left out.", "automatic capture auto"),
     entry(CAPTURE_PAGE, "What is captured", "Never for these programs", "Names separated by commas.", "automatic capture ignore exclude"),
+    entry(CAPTURE_PAGE, "Switch source", "Second source", "What a running capture can change to. A display shows everything on it, also messages.", "switch desktop display monitor window"),
+    entry(CAPTURE_PAGE, "Switch source", "Return when the game is in front", "Goes back to the game by itself.", "switch source automatic"),
+    entry(CAPTURE_PAGE, "Switch source", "Keep capturing after the game closes", "Off, the capture ends with the game. On, no other game is captured by itself meanwhile.", "switch source"),
     entry(CAPTURE_PAGE, "Vulkan games", "Use the Latch Vulkan layer", "Loads into every Vulkan app, including games with anti-cheat. Without it, Windows capture is used.", "hook"),
     entry(GAMES_PAGE, "Add a game", "Add a game", "Pick an open program or type its name.", "program own settings per game profile"),
     entry(AUDIO_PAGE, "Game sound", "Record system sound", "Everything you hear, at the level the device delivers.", "audio desktop speakers"),
@@ -656,6 +575,8 @@ const INDEX: &[Entry] = &[
     entry(SHORTCUTS_PAGE, "Shortcuts", "Instant replay on or off", "Also starts capture if it is not running.", "hotkey keys"),
     entry(SHORTCUTS_PAGE, "Shortcuts", "Screenshot", "", "hotkey keys picture"),
     entry(SHORTCUTS_PAGE, "Shortcuts", "Open the sidebar in a game", "", "hotkey keys overlay"),
+    entry(SHORTCUTS_PAGE, "Shortcuts", "Open the tray menu", "The same as a click on the icon near the clock.", "hotkey keys popup"),
+    entry(SHORTCUTS_PAGE, "Shortcuts", "Switch source", "Between the game and the second source (see Capture).", "hotkey keys display desktop"),
     entry(SHORTCUTS_PAGE, "Shortcuts", "Push to talk (hold)", "Used when the microphone is set to Push to talk.", "hotkey keys voice mic mouse button"),
     entry(STORAGE_PAGE, "Folder", "Save to", "One folder per game. Existing files are not moved.", "output directory location path drive"),
     entry(STORAGE_PAGE, "Storage limit", "Keep at most", "Over the limit, the oldest recordings are deleted for good, not moved to the Recycle Bin.", "space disk gb"),
@@ -872,6 +793,41 @@ fn show_target(page: &Settings) {
     page.set_target(view.index as i32);
 }
 
+fn show_second_source(page: &Settings) {
+    let view = STATE.with_borrow_mut(|state| {
+        let config = state.config.as_ref()?;
+        let second = &config.source_switch.second;
+        let mut view = second_source_view(second, &state.sources);
+        // Without monitors the sources are not known yet, so nothing is said to be missing.
+        if state.sources.monitors.is_empty() {
+            if matches!(second, SecondSource::Display { .. }) {
+                view.labels[view.index] = "Chosen display".into();
+            }
+            view.missing = false;
+        }
+        state.second_sources.clone_from(&view.values);
+        Some(view)
+    });
+    let Some(view) = view else { return };
+    let warning = match view.missing {
+        true => "Not available now, so there is nothing to switch to.",
+        false => "",
+    };
+    page.set_second_warning(warning.into());
+    page.set_second_sources(refill(page.get_second_sources(), strings(&view.labels)));
+    page.set_second_source(view.index as i32);
+}
+
+fn pick_second_source(ui: &App, index: usize) {
+    let value = STATE.with_borrow(|state| state.second_sources.get(index).cloned());
+    if let Some(value) = value {
+        change(ui, move |config| {
+            config.source_switch.second = value.clone();
+            Ok(())
+        });
+    }
+}
+
 /// Without monitors the sources are not known yet, so nothing is said to be missing.
 fn monitor_view(configured: &SidebarMonitor, monitors: &[MonitorInfo]) -> SidebarMonitorView {
     let mut view = sidebar_monitor_view(configured, monitors);
@@ -1075,6 +1031,9 @@ fn show(ui: &App) {
     show_games(ui, &config);
     show_target(&page);
     show_sidebar_monitor(&page);
+    show_second_source(&page);
+    page.set_return_with_game(config.source_switch.return_with_game);
+    page.set_keep_after_game(config.source_switch.keep_after_game);
     show_format(&page);
     show_resettable(&page);
     page.set_notifications(config.notifications);
@@ -1432,6 +1391,8 @@ fn set_flag(config: &mut EngineConfig, flag: i32, value: bool) -> Result<(), Str
         16 => &mut config.check_for_updates,
         11 => &mut config.appearance.hover_preview,
         15 => &mut config.hdr_recording,
+        17 => &mut config.source_switch.return_with_game,
+        18 => &mut config.source_switch.keep_after_game,
         12 => &mut config.appearance.relative_times,
         13 => &mut config.appearance.storage_ring,
         14 => {
@@ -1856,6 +1817,9 @@ pub fn connect(ui: &App) {
             Ok(())
         })
     });
+    on!(page.on_pick_second_source, |ui, index| {
+        pick_second_source(ui, index as usize)
+    });
     on!(page.on_pick_sidebar_monitor, |ui, index| {
         pick_sidebar_monitor(ui, index as usize)
     });
@@ -2005,6 +1969,13 @@ mod tests {
             video_codec: VideoCodec::Av1,
             hdr_recording: true,
             capture_target: CaptureTarget::Foreground,
+            source_switch: latch_shared::SourceSwitch {
+                second: SecondSource::Display {
+                    name: "HERE".into(),
+                },
+                return_with_game: true,
+                keep_after_game: true,
+            },
             replay: latch_shared::ReplayProfile {
                 mode: latch_shared::ReplayMode::Hybrid,
                 duration_seconds: 30,
@@ -2082,6 +2053,7 @@ mod tests {
                     "replay",
                     "recording_includes_replay",
                     "capture_target",
+                    "source_switch",
                     "auto_capture",
                     "auto_capture_ignore",
                     "vulkan_layer",
@@ -2183,15 +2155,35 @@ mod tests {
         let own = Hotkeys {
             screenshot: "F9".into(),
             push_to_talk: "Mouse4".into(),
+            open_popup: "F8".into(),
+            switch_source: "F7".into(),
             ..Hotkeys::default()
         };
         let mut keys = ctrl_alt_keys(&own);
         assert_ne!(keys, own);
-        assert_eq!(keys.push_to_talk, "Mouse4");
+        assert_eq!((&*keys.push_to_talk, &*keys.open_popup), ("Mouse4", "F8"));
+        assert_eq!(keys.switch_source, "F7");
         // Recognised as the preset, until one of the five changes.
         assert_eq!(ctrl_alt_keys(&keys), keys);
         keys.screenshot = "F9".into();
         assert_ne!(ctrl_alt_keys(&keys), keys);
+    }
+
+    #[test]
+    fn only_the_optional_shortcuts_can_be_without_keys() {
+        let none = [false; 4];
+        for field in [OPEN_POPUP, SWITCH_SOURCE] {
+            assert_eq!(pressed_keys(field, "\u{7f}", none), Ok(Some(String::new())));
+        }
+        let mut keys = Hotkeys::default();
+        let last = hotkey_mut(&mut keys, SWITCH_SOURCE as usize - 1).unwrap();
+        *last = "F7".into();
+        assert_eq!(keys.switch_source, "F7");
+        assert_eq!(HOTKEY_NAMES.len(), SWITCH_SOURCE as usize);
+        assert!(reset_loses_keys(&keys) && !own_shortcuts(&keys));
+        let same = ["F7", "F1", "F2", "F3", "F4", "F5", "F6", "F7"].map(String::from);
+        assert!(hotkey_warnings(&same, false)[7].contains(HOTKEY_NAMES[0]));
+        assert!(pressed_keys(1, "\u{7f}", none).is_err());
     }
 
     #[test]
@@ -2230,53 +2222,6 @@ mod tests {
     }
 
     #[test]
-    fn another_format_than_the_running_one_is_told() {
-        use VideoCodec::{Av1, H264, Hevc};
-        for (chosen, hdr, running) in [
-            (Hevc, false, None),
-            (Av1, true, Some((Av1, true))),
-            (H264, true, Some((Hevc, true))),
-            (H264, true, Some((H264, false))),
-        ] {
-            assert_eq!(format_warning(chosen, hdr, running), "");
-        }
-        for (chosen, hdr, running, text) in [
-            (
-                H264,
-                false,
-                (Hevc, false),
-                "This capture records HEVC. H.264 applies to the next one.",
-            ),
-            (
-                Av1,
-                false,
-                (H264, false),
-                "This capture records H.264. AV1 applies to the next one, if the graphics card can record it.",
-            ),
-            (
-                Av1,
-                true,
-                (Hevc, true),
-                "This capture records HEVC in HDR. AV1 applies to the next one, if the graphics card can record it.",
-            ),
-            (
-                H264,
-                true,
-                (Av1, true),
-                "This capture records AV1 in HDR. HEVC applies to the next one.",
-            ),
-            (
-                H264,
-                false,
-                (Hevc, true),
-                "This capture records HEVC in HDR. H.264 applies to the next one.",
-            ),
-        ] {
-            assert_eq!(format_warning(chosen, hdr, Some(running)), text);
-        }
-    }
-
-    #[test]
     fn a_game_is_described_by_what_differs() {
         let mut profile = GameProfile {
             exe: "valheim.exe".into(),
@@ -2289,7 +2234,10 @@ mod tests {
         profile.bitrate_mbps = Some(50);
         profile.replay_seconds = Some(300);
         set_profile_choice(&mut profile, ProfileField::Microphone, 3);
-        assert_eq!(summary(&profile), "50 Mbps, replay 5 min, microphone off");
+        assert_eq!(
+            profile_summary(&profile),
+            "50 Mbps, replay 5 min, microphone off"
+        );
         let known = [profile];
         assert_eq!(new_program(" hades2 ", &known), Ok("hades2.exe".into()));
         for bad in ["", ".exe", r"C:\a.exe", "VALHEIM"] {

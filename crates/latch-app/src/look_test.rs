@@ -177,20 +177,102 @@ fn every_page_fits_and_can_be_used_with_the_keyboard() {
     }
     let broken = out.join(r"valheim\valheim_2026-01-09_03-04-05_Replay.mkv");
     std::fs::write(broken, vec![7; 50_000]).unwrap();
-    // Neither the user's engine nor their settings, as in `library_test`.
-    let test = "look_test::every_page_fits_and_can_be_used_with_the_keyboard";
+    apart("every_page_fits_and_can_be_used_with_the_keyboard", &folder);
+    let _ = std::fs::remove_dir_all(sample.parent().unwrap());
+}
+
+/// Runs the test again with neither the user's engine nor their settings, as in `library_test`.
+fn apart(test: &str, folder: &Path) {
+    let test = format!("look_test::{test}");
     let page = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([test, "--exact", "--nocapture"])
-        .env("LATCH_TEST_LOOK", &folder)
+        .args([test.as_str(), "--exact", "--nocapture"])
+        .env("LATCH_TEST_LOOK", folder)
         .env("LATCH_PIPE", r"\\.\pipe\latch-test-look")
-        .env("APPDATA", &folder)
+        .env("APPDATA", folder)
         .output()
         .unwrap();
-    let _ = std::fs::remove_dir_all(&folder);
-    let _ = std::fs::remove_dir_all(sample.parent().unwrap());
+    let _ = std::fs::remove_dir_all(folder);
     let said = String::from_utf8_lossy(&page.stderr);
     assert!(page.status.success(), "{said}");
     eprintln!("{said}");
+}
+
+#[test]
+fn the_share_dialog_fits_and_closes_with_the_keyboard() {
+    if let Some(folder) = std::env::var_os("LATCH_TEST_LOOK") {
+        return share_dialog(folder.into());
+    }
+    let folder = std::env::temp_dir().join(format!("latch-look-share-{}", std::process::id()));
+    let games = folder.join(r"out\valheim");
+    std::fs::create_dir_all(&games).unwrap();
+    std::fs::create_dir_all(folder.join("Latch")).unwrap();
+    let sample = trim::tests::sample("look-share", trim::tests::NVENC);
+    std::fs::copy(
+        &sample,
+        games.join("valheim_2026-01-01_03-04-05_Replay.mkv"),
+    )
+    .unwrap();
+    // The newer one, so first in the list. Only its size matters: over what Discord takes.
+    let large = std::fs::File::create(games.join("valheim_2026-01-02_03-04-05_Clip.mp4")).unwrap();
+    large.set_len(21 << 20).unwrap();
+    drop(large);
+    apart(
+        "the_share_dialog_fits_and_closes_with_the_keyboard",
+        &folder,
+    );
+    let _ = std::fs::remove_dir_all(sample.parent().unwrap());
+}
+
+/// Never copies: that would replace the user's clipboard.
+fn share_dialog(folder: PathBuf) {
+    let look = Look {
+        page: Page::open(),
+        folder,
+    };
+    look.configure(&look.folder.join("out"));
+    settings::connect(&look.ui);
+    crate::share::connect(&look.ui);
+    look.size(1200.0, 760.0, 1.0);
+    look.appearance(InterfaceSize::Normal, Colours::BlueGrey);
+    look.scan();
+    let (ui, view) = (&look.ui, look.library());
+    for name in ["Clips", "A channel with quite a long name for its row"] {
+        let link = "https://discord.com/api/webhooks/123/test-token";
+        view.invoke_add_contact(name.into(), link.into());
+        assert_eq!(view.get_problem(), "");
+    }
+
+    for (size, name) in SIZES {
+        look.appearance(size, Colours::BlueGrey);
+        look.size(ui.get_least_width(), ui.get_least_height(), 1.0);
+        for (index, kind) in [(0, "mp4"), (1, "mkv")] {
+            view.invoke_act(index, "share".into());
+            look.until(kind, |view| view.get_dialog() == 4);
+            assert_eq!(view.get_share_converts(), kind == "mkv");
+            assert_eq!(view.get_share_warning().contains("Discord"), kind == "mp4");
+            look.save(&format!("min-{name}-dialog-share-{kind}"));
+            view.set_share_adding(true);
+            look.save(&format!("min-{name}-dialog-share-{kind}-add"));
+            look.key(Key::Escape);
+            assert_eq!(view.get_dialog(), 0, "{kind}");
+        }
+    }
+
+    look.size(1000.0, 760.0, 1.0);
+    look.key(Key::Escape);
+    look.key(Key::RightArrow);
+    look.key(Key::RightArrow);
+    look.settle();
+    let file = view.get_file_focused();
+    assert!(file >= 0);
+    look.key("s");
+    look.settle();
+    assert_eq!(view.get_dialog(), 4, "S shares the file");
+    walk(&look, "share");
+    assert_eq!(view.get_dialog(), 4);
+    look.key(Key::Escape);
+    look.settle();
+    assert_eq!((view.get_dialog(), view.get_file_focused()), (0, file));
 }
 
 fn look(folder: PathBuf) {
@@ -245,6 +327,63 @@ fn smallest_windows(look: &Look) {
         look.size(width, height, 1.0);
         ui.invoke_navigate(0);
         let view = look.library();
+        // The tallest state card, with the sidebar as icons and, in the narrowest window that can
+        // open it, with its words.
+        let status = latch_shared::EngineStatus {
+            capturing: true,
+            recording: true,
+            replay_enabled: true,
+            executable: Some("valheim.exe".into()),
+            can_switch_source: true,
+            second_source: Some("Display 2".into()),
+            switching_source: true,
+            ..Default::default()
+        };
+        // The game has closed and the display stays captured: there is no button, the note must show.
+        let sidebar = |second: Option<&str>| {
+            crate::STATUS.set(Some(latch_shared::EngineStatus {
+                can_switch_source: false,
+                switching_source: false,
+                second_source: second.map(Into::into),
+                ..status.clone()
+            }));
+            crate::show_status(ui);
+            let picture = look.settle();
+            let rows = picture.chunks(width.round() as usize);
+            rows.flat_map(|row| &row[..54]).copied().collect::<Vec<_>>()
+        };
+        let quiet = sidebar(None);
+        assert!(
+            sidebar(Some("Display 2")) != quiet,
+            "no sign of the display"
+        );
+        assert_eq!(ui.get_switch_action(), "");
+        assert!(ui.get_switch_note().contains("Display 2"));
+        look.save(&format!("min-{name}-switch-closed"));
+        look.size(1120.0, height, 1.0);
+        look.save(&format!("open-{name}-switch-closed"));
+        look.size(width, height, 1.0);
+        // Also with the longest action, which has no note.
+        crate::STATUS.set(Some(latch_shared::EngineStatus {
+            second_source: None,
+            switching_source: false,
+            ..status.clone()
+        }));
+        crate::show_status(ui);
+        look.size(1120.0, height, 1.0);
+        look.save(&format!("open-{name}-switch-offer"));
+        look.size(width, height, 1.0);
+        crate::STATUS.set(Some(status.clone()));
+        crate::show_status(ui);
+        look.save(&format!("min-{name}-switch"));
+        look.size(1120.0, height, 1.0);
+        look.save(&format!("open-{name}-switch"));
+        look.size(1120.0, 760.0, 1.0);
+        look.save(&format!("tall-{name}-switch"));
+        crate::STATUS.set(None);
+        crate::show_status(ui);
+        look.size(width, height, 1.0);
+        look.appearance(size, Colours::BlueGrey);
         for (index, place) in ["date", "large", "small", "list", "details"]
             .iter()
             .enumerate()
@@ -353,11 +492,16 @@ fn scales(look: &Look) {
     }
 }
 
-/// Where the focus ring is: the box around what has its colour now and had another one before.
+/// Where the focus ring is: the box around what has its colour now and had another one before. Only
+/// what is two pixels thick counts: the thinner borders of selected controls move when a page scrolls.
 fn ring(before: &[Rgb8Pixel], after: &[Rgb8Pixel], width: usize) -> Option<[usize; 4]> {
     let accent = Rgb8Pixel::new(0x5a, 0xa7, 0xff);
     let new = before.iter().zip(after).enumerate();
-    let new = new.filter(|(_, (old, new))| **new == accent && **old != accent);
+    let thick = |at: usize| {
+        let block = [at, at + 1, at + width, at + width + 1];
+        block.iter().all(|at| after.get(*at) == Some(&accent))
+    };
+    let new = new.filter(|(at, (old, new))| **new == accent && **old != accent && thick(*at));
     let places: Vec<_> = new.map(|(at, _)| (at % width, at / width)).collect();
     if places.len() < 12 {
         return None;
@@ -392,6 +536,7 @@ fn walk(look: &Look, name: &str) -> Vec<[usize; 4]> {
     let width = look.ui.window().size().width as usize;
     let mut before = look.settle();
     let mut stops: Vec<[usize; 4]> = Vec::new();
+    let mut pictures = Vec::new();
     let mut hidden = 0;
     for _ in 0..60 {
         look.press(Key::Tab);
@@ -410,12 +555,20 @@ fn walk(look: &Look, name: &str) -> Vec<[usize; 4]> {
             // A page that scrolls back to its first stop changes too much for it to be known again.
             Some(stop) if stops.len() > 2 && stops[..2].contains(&stop) => {
                 eprintln!("{name}: {} stops, {hidden} unseen", stops.len());
-                let trap = (1..stops.len()).find(|at| stops[..*at].contains(&stops[*at]));
+                // On a page that has scrolled another control can be where an earlier one was, so a
+                // stop is the same only if the whole picture is.
+                let same = |one: usize, other: usize| {
+                    stops[one] == stops[other] && pictures[one] == pictures[other]
+                };
+                let trap = (1..stops.len()).find(|at| (0..*at).any(|earlier| same(earlier, *at)));
                 assert_eq!(trap, None, "{name}: {stops:?}");
                 assert_eq!(hidden, 0, "{name}: {stops:?}");
                 return stops;
             }
-            Some(stop) => stops.push(stop),
+            Some(stop) => {
+                stops.push(stop);
+                pictures.push(after.clone());
+            }
             None if stops
                 .last()
                 .is_some_and(|last| scrolled_below(&before, &after, width, *last)) => {}
@@ -546,6 +699,25 @@ fn vanishing(look: &Look) {
     ui.invoke_navigate(0);
     look.key(Key::Escape);
     alive("before");
+
+    // The switch goes away while it has the keyboard.
+    let asked = std::rc::Rc::new(std::cell::Cell::new(None));
+    let heard = asked.clone();
+    ui.on_switch_source(move |second| heard.set(Some(second)));
+    ui.set_capturing(true);
+    ui.set_can_save(false);
+    ui.set_switch_action("Show display or window".into());
+    ui.set_switch_second(true);
+    look.settle();
+    // Save replay is off and left out, so the fifth stop is Record and the sixth the switch.
+    (0..6).for_each(|_| look.key(Key::Tab));
+    look.key(Key::Return);
+    assert_eq!(asked.get(), Some(true), "the switch is pressed");
+    ui.set_switch_action("".into());
+    look.settle();
+    alive("the button of the switch");
+    ui.set_capturing(false);
+    look.settle();
 
     // The capture ends, in the order of `show_status`.
     let saves = std::rc::Rc::new(std::cell::Cell::new(0));

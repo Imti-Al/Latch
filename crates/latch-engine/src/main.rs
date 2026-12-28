@@ -276,6 +276,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&response)?);
             Ok(())
         }
+        Some("--switch") => {
+            let second = match std::env::args().nth(2).as_deref() {
+                Some("second") => true,
+                Some("game") => false,
+                _ => return Err("usage: --switch second|game".into()),
+            };
+            let response = latch_engine::control::request(&latch_shared::ControlRequest::new(
+                13,
+                latch_shared::ControlCommand::SwitchSource { second },
+            ))?;
+            println!("{}", serde_json::to_string_pretty(&response)?);
+            Ok(())
+        }
         Some("--stop") => {
             let response = latch_engine::control::request(&latch_shared::ControlRequest::new(
                 4,
@@ -294,7 +307,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("--help") | None => {
             println!(
-                "Latch engine\n\n--probe          Report NVIDIA, D3D11, NVENC and WGC capabilities\n--encode-spike   Write a 120-frame H.264 NVENC spike\n--hook-spike     Inject into a launched dx11_target and record it [out] [--resize --msaa --srgb]\n--hook-attach    Inject into a running process: <pid> [seconds] [out]\n--session-test   Scripted replay/recording run: <pid|fg> [auto|hook|wgc]\n--audio-spike    Capture 50 system or microphone audio buffers\n--aac-spike      Encode 50 audio buffers as AAC in MKV\n--serve          Listen on the local control pipe\n--audio-devices  List audio endpoints (and the Windows defaults)\n--audio-level    Peak level of an endpoint: system|microphone [name|default] [seconds]\n--background     Start the engine hidden (log: %APPDATA%\\Latch\\engine.log)\n--arm            Arm capture + RAM replay: [pid] [auto|hook|wgc] (default: foreground)\n--disarm         Stop capture\n--start          Start continuous recording (use 'clean' to omit pre-roll)\n--save           Save the current replay buffer\n--screenshot     Save a PNG of the capture, or of the window in front\n--replay         Enable or disable replay admission (on|off)\n--stop           Stop continuous recording\n--target         What arming captures: any|foreground|window <exe>|display <n> (no argument shows it)\n--sources        List monitors and windows a target can name\n--autostart      Start with Windows: on|off (no argument shows it)\n--status         Query engine status\n\nHotkeys: (defaults) Alt+F10 save replay, Alt+F9 start/stop recording, Alt+Shift+F10 arm capture on the foreground game / toggle replay\nSettings: %APPDATA%\\Latch\\config.json"
+                "Latch engine\n\n--probe          Report NVIDIA, D3D11, NVENC and WGC capabilities\n--encode-spike   Write a 120-frame H.264 NVENC spike\n--hook-spike     Inject into a launched dx11_target and record it [out] [--resize --msaa --srgb]\n--hook-attach    Inject into a running process: <pid> [seconds] [out]\n--session-test   Scripted replay/recording run: <pid|fg> [auto|hook|wgc]\n--audio-spike    Capture 50 system or microphone audio buffers\n--aac-spike      Encode 50 audio buffers as AAC in MKV\n--serve          Listen on the local control pipe\n--audio-devices  List audio endpoints (and the Windows defaults)\n--audio-level    Peak level of an endpoint: system|microphone [name|default] [seconds]\n--background     Start the engine hidden (log: %APPDATA%\\Latch\\engine.log)\n--arm            Arm capture + RAM replay: [pid] [auto|hook|wgc] (default: foreground)\n--disarm         Stop capture\n--start          Start continuous recording (use 'clean' to omit pre-roll)\n--save           Save the current replay buffer\n--screenshot     Save a PNG of the capture, or of the window in front\n--replay         Enable or disable replay admission (on|off)\n--stop           Stop continuous recording\n--switch         Show the second source or the game in the capture: second|game\n--target         What arming captures: any|foreground|window <exe>|display <n> (no argument shows it)\n--sources        List monitors and windows a target can name\n--autostart      Start with Windows: on|off (no argument shows it)\n--status         Query engine status\n\nHotkeys: (defaults) Alt+F10 save replay, Alt+F9 start/stop recording, Alt+Shift+F10 arm capture on the foreground game / toggle replay\nSettings: %APPDATA%\\Latch\\config.json"
             );
             Ok(())
         }

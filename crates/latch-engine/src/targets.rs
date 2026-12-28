@@ -1,6 +1,8 @@
 //! Capture-target resolution: which window or monitor a capture arms on.
 
-use latch_shared::{CaptureSources, CaptureTarget, MonitorInfo, WindowInfo};
+use latch_shared::{
+    CaptureSources, CaptureTarget, MonitorInfo, SecondSource, WindowInfo, program_key,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -15,6 +17,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR};
 
 use crate::profiles::process_name;
+use crate::session::SecondView;
 
 /// Raw handles as integers: HWND/HMONITOR are plain ids, but raw pointers are not `Send`.
 #[derive(Clone, Copy)]
@@ -62,6 +65,71 @@ pub fn resolve(pid: Option<u32>, target: &CaptureTarget) -> Result<(u32, Source)
             .nth(*index as usize)
             .map(|(handle, _)| (0, Source::Monitor(handle.0 as isize)))
             .ok_or_else(|| format!("display {index} does not exist")),
+    }
+}
+
+/// What `second` names right now, for a capture of the game `game_pid` armed on `game_source`.
+pub fn second_view(
+    game_pid: u32,
+    game_source: Source,
+    second: &SecondSource,
+) -> Result<SecondView, String> {
+    let display = |wanted: &dyn Fn(HMONITOR, &MonitorInfo) -> bool| {
+        monitors()
+            .into_iter()
+            .find(|(monitor, info)| wanted(*monitor, info))
+            .map(|(monitor, info)| SecondView {
+                source: Source::Monitor(monitor.0 as isize),
+                window: None,
+                label: format!("Display {}", info.index + 1),
+            })
+    };
+    match second {
+        SecondSource::GameDisplay => {
+            let game = match game_source {
+                Source::Window(known) => {
+                    display_of(shown_window(game_pid, Some(known)).unwrap_or(known))
+                }
+                monitor => monitor,
+            };
+            let Source::Monitor(game) = game else {
+                return Err("the game's display is unknown".into());
+            };
+            display(&|monitor, _| monitor.0 as isize == game)
+                .ok_or_else(|| "the game's display is not connected".into())
+        }
+        SecondSource::Display { name } => display(&|_, info| info.name == *name)
+            .ok_or_else(|| "the display chosen as second source is not connected".into()),
+        SecondSource::Window { exe } => {
+            let wanted = program_key(exe);
+            let mut game = false;
+            // `windows_of_interest` never lists Latch's own windows.
+            for (_, pid) in windows_of_interest() {
+                let Ok(name) = process_name(pid) else {
+                    continue;
+                };
+                if program_key(&name) != wanted {
+                    continue;
+                }
+                if pid == game_pid {
+                    game = true;
+                    continue;
+                }
+                let window = largest_window(pid)
+                    .ok_or_else(|| format!("no window of {exe} is open"))?
+                    .0 as isize;
+                return Ok(SecondView {
+                    source: Source::Window(window),
+                    window: Some(window),
+                    label: name,
+                });
+            }
+            Err(if game {
+                format!("{exe} is the game being captured")
+            } else {
+                format!("no window of {exe} is open")
+            })
+        }
     }
 }
 
@@ -176,6 +244,11 @@ pub fn shown_window(pid: u32, known: Option<isize>) -> Option<isize> {
         .map(|window| window.0 as isize)
 }
 
+/// Whether the process shows a window, minimised or not.
+pub fn has_window(pid: u32) -> bool {
+    largest_window(pid).is_some()
+}
+
 fn largest_window(pid: u32) -> Option<HWND> {
     let area = |window: HWND| {
         let mut rect = RECT::default();
@@ -286,4 +359,22 @@ pub fn covers_monitor(window: HWND) -> bool {
         && rect.top <= screen.top
         && rect.right >= screen.right
         && rect.bottom >= screen.bottom
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_source_that_is_not_there_is_an_error() {
+        let view = |second| second_view(1, Source::Window(0), &second);
+        let display = SecondSource::Display {
+            name: "no such display".into(),
+        };
+        assert!(view(display).is_err_and(|error| error.contains("not connected")));
+        for exe in ["no-such-program.exe", "latch-engine.exe"] {
+            let window = SecondSource::Window { exe: exe.into() };
+            assert!(view(window).is_err_and(|error| error.contains("is open")));
+        }
+    }
 }

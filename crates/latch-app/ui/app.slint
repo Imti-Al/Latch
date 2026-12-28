@@ -72,6 +72,11 @@ export component App inherits Window {
     in property <bool> recording;
     in property <bool> capturing;
     in property <bool> can-save;
+    /// The source switch of the state card; no action while there is nothing to switch.
+    in property <string> switch-action;
+    in property <string> switch-note;
+    /// What the button asks for.
+    in property <bool> switch-second;
     in-out property <string> notice;
     in-out property <string> note;
 
@@ -101,7 +106,7 @@ export component App inherits Window {
     property <int> keys-asked: Editor.keys-asked;
     changed keys-asked => { keys.focus(); }
     property <bool> saving: Editor.saving;
-    changed saving => { if (!root.confirming && !Settings.asking) { keys.focus(); } }
+    changed saving => { if (!root.confirming && !Settings.asking && Library.dialog == 0) { keys.focus(); } }
     property <bool> marked: Editor.marked;
     changed marked => { if (!root.marked) { keys.focus(); } }
 
@@ -110,6 +115,7 @@ export component App inherits Window {
     callback start-capture;
     callback save-replay;
     callback toggle-recording;
+    callback switch-source(bool);
     callback set-sidebar-collapsed(bool);
     callback refresh-library;
     callback open-library-folder;
@@ -275,6 +281,10 @@ export component App inherits Window {
                     capturing: root.capturing;
                     recording: root.recording;
                     can-save: root.can-save;
+                    switch-action: root.switch-action;
+                    switch-note: root.switch-note;
+                    short: root.height < 500px;
+                    switch-source => { root.switch-source(root.switch-second); }
                     lost-focus => { keys.focus(); }
                     start-engine => { root.start-engine(); }
                     start-capture => { root.start-capture(); }
@@ -307,6 +317,7 @@ export component App inherits Window {
                 note: root.note;
                 notice: root.notice;
                 saving: Editor.saving;
+                sending: Editor.sending;
                 progress: Editor.progress;
                 cancel-saving => { Editor.cancel(); }
                 lost-focus => { keys.focus(); }

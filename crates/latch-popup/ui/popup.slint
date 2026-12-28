@@ -25,7 +25,7 @@ export component Popup inherits Window {
     always-on-top: true;
     /// The size the content is designed for; the window is placed with the same numbers.
     out property <length> full-width: 320px;
-    out property <length> full-height: 480px;
+    out property <length> full-height: 630px;
     /// The height the monitor has room for. A shorter window scrolls its cards.
     in property <length> room: root.full-height;
     width: root.full-width;
@@ -43,6 +43,16 @@ export component Popup inherits Window {
     in property <string> detail: "Looking for the engine";
     in property <string> extra;
     in property <bool> capturing;
+    /// Says that the captured program has settings of its own.
+    in property <string> override-note;
+    /// Switching between the game and the second source; empty while there is nothing to switch.
+    in property <string> switch-action;
+    /// What is captured instead of the game, or being waited for.
+    in property <string> switch-note;
+    /// What the switch asks for: the second source, or the game.
+    in property <bool> switch-second;
+    /// File name of the last replay, recording or screenshot saved.
+    in property <string> last-saved;
     in property <bool> replay-on;
     in property <bool> can-save;
     in property <bool> recording;
@@ -63,13 +73,18 @@ export component Popup inherits Window {
     property <string> message: root.busy ? "Working..." : root.notice != "" ? root.notice : root.problem;
     property <bool> picker-focused;
 
+    /// How much of the cards does not fit and has to be scrolled to.
+    out property <length> hidden-height: max(0px, cards.preferred-height - body.visible-height);
+
     callback toggle-replay;
     callback save-replay;
     callback toggle-recording;
     callback toggle-capture;
+    callback switch-source;
     callback set-mode(int);
     callback pick(int);
     callback toggle-autostart;
+    callback show-saved;
     callback open-app;
     callback exit-latch;
     callback start-engine;
@@ -119,7 +134,7 @@ export component Popup inherits Window {
                 vertical-stretch: 1;
                 // The scroll bar lies over the content: leave it room where there can be one.
                 content-width: self.visible-width - (root.room < root.full-height || root.message != "" ? 14px : 0px);
-                VerticalLayout {
+                cards := VerticalLayout {
                     alignment: start;
                     spacing: 8px;
 
@@ -180,6 +195,44 @@ export component Popup inherits Window {
                             clicked => { root.toggle-capture(); }
                             changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
                         }
+                        if root.switch-action != "": Button {
+                            text: root.switch-action;
+                            enabled: !root.busy;
+                            clicked => { root.switch-source(); }
+                            changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                        }
+                        // Below its button, which stays put when the note arrives.
+                        if root.switch-note != "": Text {
+                            text: root.switch-note;
+                            color: Theme.warning;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                        }
+                        // Last in the card: it arrives late and must not move the buttons.
+                        if root.override-note != "": Text {
+                            text: root.override-note;
+                            color: Theme.dim;
+                            font-size: Theme.small;
+                            wrap: word-wrap;
+                            // Three lines at most.
+                            height: min(self.preferred-height, 48px);
+                            overflow: elide;
+                        }
+                    }
+
+                    if root.online && root.last-saved != "": Card {
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text { text: "Last saved"; color: Theme.dim; font-size: Theme.small; vertical-alignment: center; horizontal-stretch: 1; }
+                            Button {
+                                text: "Show in folder";
+                                icon: Icons.folder;
+                                font-size: Theme.small;
+                                clicked => { root.show-saved(); }
+                                changed focused => { if (self.focused) { root.reveal(self.absolute-position.y, self.height); } }
+                            }
+                        }
+                        Text { text: root.last-saved; color: Theme.text; font-size: Theme.small; overflow: elide; }
                     }
 
                     if root.online: Card {

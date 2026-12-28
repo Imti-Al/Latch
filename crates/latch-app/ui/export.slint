@@ -229,6 +229,7 @@ export component ExportPanel inherits VerticalLayout {
             }
             Text { text: Editor.saved-more; color: Theme.dim; font-size: Theme.small; wrap: word-wrap; }
         }
+        if !Editor.saving && Editor.saved: Button { text: "Share"; accessible-label: "Share the exported file"; icon: Icons.share; primary: true; clicked => { root.release-focus(); Editor.share-saved(); } }
         if !Editor.saving && Editor.saved: HorizontalLayout {
             spacing: 6px;
             Button { text: "Show in folder"; accessible-label: "Show the exported file"; icon: Icons.folder; horizontal-stretch: 1; clicked => { Editor.reveal-saved(); } }

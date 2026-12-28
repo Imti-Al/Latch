@@ -15,6 +15,10 @@ pub struct Hotkeys {
     /// Opens/closes the in-game sidebar (only when `overlay_sidebar` is on).
     pub toggle_sidebar: String,
     pub screenshot: String,
+    /// Opens the tray popup. Empty = no shortcut, the default: it would take keys from games.
+    pub open_popup: String,
+    /// Switches a running capture between the game and the second source. Empty = no shortcut, the default.
+    pub switch_source: String,
     /// Held to talk when `audio.microphone_mode` is `push_to_talk`. Only watched, never taken from
     /// the game, so it may be a bare key or a mouse button and match the game's own key.
     pub push_to_talk: String,
@@ -29,6 +33,8 @@ impl Default for Hotkeys {
             toggle_replay: "Alt+Shift+F10".into(),
             toggle_sidebar: "Alt+Z".into(),
             screenshot: "Alt+F1".into(),
+            open_popup: String::new(),
+            switch_source: String::new(),
             push_to_talk: "V".into(),
         }
     }
@@ -73,6 +79,30 @@ impl CaptureTarget {
             Self::Display { index } => format!("display {}", index + 1),
         }
     }
+}
+
+/// What a running capture of a game shows after `SwitchSource`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SecondSource {
+    /// The display the game is on.
+    #[default]
+    GameDisplay,
+    /// Always this display (`MonitorInfo::name`).
+    Display { name: String },
+    /// The largest window of this executable.
+    Window { exe: String },
+}
+
+/// Switching a running capture between the game and a second source.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SourceSwitch {
+    pub second: SecondSource,
+    /// Back to the game by itself when it comes to the front again.
+    pub return_with_game: bool,
+    /// Go on with the second source when the game closes, instead of ending the capture.
+    pub keep_after_game: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -229,6 +259,7 @@ pub struct EngineConfig {
     /// the same if the graphics card cannot encode that.
     pub hdr_recording: bool,
     pub capture_target: CaptureTarget,
+    pub source_switch: SourceSwitch,
     pub replay: ReplayProfile,
     pub audio: AudioProfile,
     /// Used by the app only.
@@ -265,6 +296,7 @@ impl Default for EngineConfig {
             video_codec: VideoCodec::default(),
             hdr_recording: false,
             capture_target: CaptureTarget::default(),
+            source_switch: SourceSwitch::default(),
             replay: ReplayProfile::default(),
             audio: AudioProfile::default(),
             export_audio: ExportAudio::default(),
@@ -390,6 +422,22 @@ impl EngineConfig {
         ] {
             parse_hotkey(hotkey)?;
         }
+        for optional in [&self.hotkeys.open_popup, &self.hotkeys.switch_source] {
+            if !optional.is_empty() {
+                parse_hotkey(optional)?;
+            }
+        }
+        match &self.source_switch.second {
+            SecondSource::Display { name } if name.is_empty() => {
+                return Err("the second source needs a display".into());
+            }
+            SecondSource::Window { exe } if program_key(exe).is_empty() => {
+                return Err(
+                    "the second source needs a program name such as \"firefox.exe\"".into(),
+                );
+            }
+            _ => {}
+        }
         parse_held_key(&self.hotkeys.push_to_talk)?;
         if !NOTIFICATION_SECONDS.contains(&self.notification_seconds) {
             return Err(format!(
@@ -499,6 +547,24 @@ mod tests {
             ..Default::default()
         };
         config.validate().unwrap();
+    }
+
+    #[test]
+    fn only_the_popup_can_be_without_a_shortcut() {
+        let mut config = EngineConfig::default();
+        assert!(config.hotkeys.open_popup.is_empty());
+        config.validate().unwrap();
+        assert!(config.hotkeys.switch_source.is_empty());
+        config.hotkeys.switch_source = "D".into();
+        assert!(config.validate().is_err());
+        config.hotkeys.switch_source = "Ctrl+Alt+D".into();
+        assert!(config.validate().is_ok());
+        config.hotkeys.open_popup = "P".into();
+        assert!(config.validate().is_err());
+        config.hotkeys.open_popup = "Ctrl+Alt+P".into();
+        config.validate().unwrap();
+        config.hotkeys.screenshot.clear();
+        assert!(config.validate().is_err());
     }
 
     #[test]
@@ -615,6 +681,7 @@ mod capture_target_tests {
         // An old config without the key keeps working and arms on fullscreen games.
         let config: EngineConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(config.capture_target, CaptureTarget::AnyGame);
+        assert_eq!(config.source_switch, SourceSwitch::default());
         // Settings added later take their default when a file lacks them; a present value wins.
         assert!(config.notifications && config.overlay_notifications);
         let kept: EngineConfig =

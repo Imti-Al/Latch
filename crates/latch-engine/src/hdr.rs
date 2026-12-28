@@ -638,6 +638,10 @@ impl Input {
         }
     }
 
+    pub fn of_hook(&self) -> bool {
+        self.origin == Origin::Hook
+    }
+
     pub fn set_display(&mut self, display: Display) {
         self.display = display;
     }

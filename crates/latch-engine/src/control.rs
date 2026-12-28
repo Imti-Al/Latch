@@ -28,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -57,6 +58,8 @@ pub struct ControlState {
     recording_since: Option<Instant>,
     /// Cached: reading it spawns reg.exe, too slow for every status poll.
     autostart: bool,
+    /// `EngineStatus::last_saved`; a screenshot is saved on a thread of its own.
+    last_saved: Arc<Mutex<Option<PathBuf>>>,
 }
 
 impl ControlState {
@@ -139,7 +142,7 @@ impl ControlState {
                     session.stop().map(|recording| {
                         tray::notify(NotificationKind::CaptureEnded, "Latch", "Capture stopped");
                         if let Some(path) = recording {
-                            self.apply_storage_limit(path);
+                            self.file_saved(path);
                         }
                     })
                 }
@@ -177,7 +180,7 @@ impl ControlState {
                             "Recording saved",
                             &file_label(&path),
                         );
-                        self.apply_storage_limit(path);
+                        self.file_saved(path);
                     }
                     None => tray::notify_about(
                         Some(NotificationGroup::Recording),
@@ -210,13 +213,14 @@ impl ControlState {
                         } else {
                             "Instant Replay paused"
                         },
-                        &session.shared.executable,
+                        &captured_label(session),
                     );
                     Ok(())
                 }
                 None => Err("no replay session is active".into()),
             },
             ControlCommand::TakeScreenshot => self.take_screenshot(),
+            ControlCommand::SwitchSource { second } => self.switch_source(second),
             ControlCommand::AddMarker { .. } => Err("markers are not implemented".into()),
             ControlCommand::ListCaptureSources
             | ControlCommand::ListAudioDevices
@@ -260,6 +264,7 @@ impl ControlState {
         crate::meters::configure(&self.config.audio);
         crate::auto_capture::configure(&self.config);
         if let Some(session) = &self.session {
+            self.apply_switch_rules(session);
             let shared = &session.shared;
             session.set_talk(talk_rule(&settings_for(
                 &self.config,
@@ -299,9 +304,40 @@ impl ControlState {
             return Err("capture is already active".into());
         }
         let options = session_options(&self.config, pid, backend)?;
-        self.session = Some(Session::start(options)?);
+        let session = Session::start(options)?;
+        self.apply_switch_rules(&session);
+        self.session = Some(session);
         self.last_error = None;
         Ok(())
+    }
+
+    fn apply_switch_rules(&self, session: &Session) {
+        let rules = &self.config.source_switch;
+        session.set_switch_rules(rules.return_with_game, rules.keep_after_game);
+    }
+
+    fn switch_source(&self, second: bool) -> Result<(), String> {
+        let session = self.session.as_ref().ok_or("capture is not active")?;
+        let state = session.switch_state();
+        if !state.can_switch {
+            return Err(match state.second {
+                Some(_) => "the game has closed",
+                None => "this capture cannot switch sources; it needs a capture of a game",
+            }
+            .into());
+        }
+        if !second {
+            return session.show_game();
+        }
+        // Whatever the setting or the window has become: the one shown stays.
+        if state.second.is_some() && state.switching {
+            return session.keep_second();
+        }
+        session.show_second(crate::targets::second_view(
+            session.shared.pid,
+            session.shared.source,
+            &self.config.source_switch.second,
+        )?)
     }
 
     /// Recording without armed capture arms it on the foreground window first.
@@ -333,7 +369,8 @@ impl ControlState {
         Ok(())
     }
 
-    fn apply_storage_limit(&self, saved: PathBuf) {
+    fn file_saved(&self, saved: PathBuf) {
+        remember_saved(&self.last_saved, &saved);
         crate::storage::after_save(
             output_root(&self.config),
             self.config.storage_limit_gb,
@@ -346,7 +383,7 @@ impl ControlState {
         let (frame, source, name) = match &self.session {
             Some(session) => (
                 Some(session.request_screenshot()?),
-                session.shared.source,
+                session.live_source(),
                 session.shared.executable.clone(),
             ),
             None => {
@@ -366,6 +403,7 @@ impl ControlState {
             }
         };
         let root = output_root(&self.config);
+        let last_saved = self.last_saved.clone();
         std::thread::spawn(move || {
             let pixels = frame
                 .and_then(|frame| frame.recv_timeout(Duration::from_secs(1)).ok())
@@ -373,11 +411,14 @@ impl ControlState {
                 .unwrap_or_else(|| crate::screenshot::capture_once(source));
             let path = available_screenshot_path(&root, &name, local_timestamp());
             match pixels.and_then(|pixels| crate::screenshot::save_png(&path, &pixels)) {
-                Ok(()) => tray::notify(
-                    NotificationKind::ScreenshotSaved,
-                    "Screenshot saved",
-                    &file_label(&path),
-                ),
+                Ok(()) => {
+                    remember_saved(&last_saved, &path);
+                    tray::notify(
+                        NotificationKind::ScreenshotSaved,
+                        "Screenshot saved",
+                        &file_label(&path),
+                    );
+                }
                 Err(error) => {
                     eprintln!("screenshot failed: {error}");
                     tray::notify(NotificationKind::Error, "Screenshot failed", &error);
@@ -394,6 +435,11 @@ impl ControlState {
             capture_target: self.config.capture_target.clone(),
             autostart: self.autostart,
             last_error: self.last_error.clone(),
+            last_saved: self
+                .last_saved
+                .lock()
+                .ok()
+                .and_then(|path| Some(path.as_ref()?.to_string_lossy().into_owned())),
             ..Default::default()
         };
         if let Some(session) = &self.session {
@@ -405,6 +451,10 @@ impl ControlState {
                 .filter(|_| status.recording)
                 .map_or(0.0, |since| since.elapsed().as_secs_f64());
             status.replay_enabled = shared.replay_enabled();
+            let switch = session.switch_state();
+            status.can_switch_source = switch.can_switch;
+            status.second_source = switch.second;
+            status.switching_source = switch.switching;
             status.capture_backend = shared.backend().map(str::to_owned);
             status.video_codec = shared.info.get().map(|info| info.codec);
             status.hdr = shared.info.get().is_some_and(|info| info.hdr.is_some());
@@ -453,7 +503,7 @@ impl ControlState {
                     );
                     self.last_error = last_message;
                     if let Some(path) = recording {
-                        self.apply_storage_limit(path);
+                        self.file_saved(path);
                     }
                 }
                 Err(error) => {
@@ -481,7 +531,7 @@ impl ControlState {
                     "Replay saved",
                     &saved_text(self.save_seconds, &path),
                 );
-                self.apply_storage_limit(path);
+                self.file_saved(path);
                 Ok(())
             }
             Ok(Err(error)) => {
@@ -584,9 +634,13 @@ fn hotkey_action(id: usize) {
         tray::toggle_sidebar();
         return;
     }
+    if id == 6 {
+        tray::toggle_popup();
+        return;
+    }
     let request = match id {
         1 => ControlRequest::new(101, ControlCommand::SaveReplay),
-        2 | 3 => ControlRequest::new(102, ControlCommand::QueryStatus),
+        2 | 3 | 7 => ControlRequest::new(102, ControlCommand::QueryStatus),
         5 => ControlRequest::new(105, ControlCommand::TakeScreenshot),
         _ => return,
     };
@@ -607,11 +661,20 @@ fn hotkey_action(id: usize) {
             pid: None,
             backend: None,
         },
+        7 => ControlCommand::SwitchSource {
+            second: switch_to_second(&status),
+        },
         _ => return,
     };
     if let Err(error) = request_checked(&ControlRequest::new(104, command)) {
         eprintln!("hotkey command failed: {error}");
     }
+}
+
+/// The shortcut asks for the source that is not shown; while a change is waiting, for the shown one,
+/// which cancels it.
+fn switch_to_second(status: &EngineStatus) -> bool {
+    status.second_source.is_some() == status.switching_source
 }
 
 /// `request`, with a refused command (ok = false) turned into an error.
@@ -639,6 +702,12 @@ fn register_hotkeys(
     ];
     if sidebar {
         hotkeys.push((4, &keys.toggle_sidebar));
+    }
+    if !keys.open_popup.is_empty() {
+        hotkeys.push((6, &keys.open_popup));
+    }
+    if !keys.switch_source.is_empty() {
+        hotkeys.push((7, &keys.switch_source));
     }
     for (id, text) in hotkeys {
         // Another program may own a combination (overlays often do). Losing one hotkey must
@@ -807,6 +876,12 @@ pub(crate) fn await_line(file: &File) -> Result<(), String> {
     Err("no complete request arrived in time".into())
 }
 
+fn remember_saved(last: &Mutex<Option<PathBuf>>, path: &std::path::Path) {
+    if let Ok(mut last) = last.lock() {
+        *last = Some(path.to_owned());
+    }
+}
+
 fn file_label(path: &std::path::Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -825,10 +900,13 @@ fn saved_text(seconds: u64, path: &std::path::Path) -> String {
 }
 
 fn current_game_label(session: &Option<Session>) -> String {
-    session
-        .as_ref()
-        .map(|session| session.shared.executable.clone())
-        .unwrap_or_default()
+    session.as_ref().map(captured_label).unwrap_or_default()
+}
+
+/// The game, or what is captured instead of it.
+fn captured_label(session: &Session) -> String {
+    let second = session.switch_state().second;
+    second.unwrap_or_else(|| session.shared.executable.clone())
 }
 
 fn talk_rule(config: &EngineConfig) -> TalkRule {
@@ -970,5 +1048,35 @@ mod tests {
         assert!(unavailable.error.unwrap().contains("replay"));
         let (_, shutdown) = state.handle(ControlRequest::new(3, ControlCommand::Shutdown));
         assert!(shutdown);
+    }
+
+    #[test]
+    fn switching_needs_a_capture_and_the_shortcut_toggles_or_cancels() {
+        let mut state = ControlState::default();
+        let (response, _) = state.handle(ControlRequest::new(
+            1,
+            ControlCommand::SwitchSource { second: true },
+        ));
+        assert_eq!(response.error.as_deref(), Some("capture is not active"));
+
+        let mut status = EngineStatus::default();
+        assert!(switch_to_second(&status));
+        status.switching_source = true;
+        assert!(!switch_to_second(&status));
+        status.second_source = Some("Display 2".into());
+        assert!(switch_to_second(&status));
+        status.switching_source = false;
+        assert!(!switch_to_second(&status));
+    }
+
+    #[test]
+    fn status_names_the_last_saved_file() {
+        let mut state = ControlState::default();
+        assert_eq!(state.status().last_saved, None);
+        let last = state.last_saved.clone();
+        for name in ["a.mkv", "b.png"] {
+            remember_saved(&last, std::path::Path::new(name));
+            assert_eq!(state.status().last_saved.as_deref(), Some(name));
+        }
     }
 }

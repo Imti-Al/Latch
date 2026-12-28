@@ -5,6 +5,8 @@
 //! memory pressure shortens retention but never touches the continuous queue; a stalled or failed
 //! continuous writer stops recording visibly and never blocks the encoder.
 
+mod stage;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
@@ -14,20 +16,19 @@ use std::time::{Duration, Instant};
 
 use crate::targets::Source;
 use latch_shared::{
-    AudioProfile, AudioSourceStatus, AudioTracks, FramePacer, MOD_ALT, MOD_CONTROL, MOD_SHIFT,
-    MOD_WIN, VideoCodec,
+    AudioProfile, AudioSourceStatus, AudioTracks, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+    VideoCodec,
 };
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
-use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
 use crate::aac::AacEncoder;
 use crate::audio::WasapiAudio;
 use crate::convert::VideoConverter;
 use crate::gpu::D3d11;
-use crate::hdr::{Display, Input, Mastering, Origin, display_of};
+use crate::hdr::{Input, Mastering, Origin, display_of};
 use crate::hook_capture::HookSource;
 use crate::mixer::Mixer;
 use crate::mux::{AudioTrack, MIXED_TITLE, MkvMuxer, source_title};
@@ -36,6 +37,7 @@ use crate::p010::P010Converter;
 use crate::replay::{EncodedPacket, PacketKind, ReplayBuffer, ReplayError, ReplayLimits};
 use crate::screenshot::Pixels;
 use crate::wgc::{WgcSource, scaled_output_dimensions};
+use stage::{Feed, Game, Stage};
 
 pub const FPS: u32 = 60;
 // ~13 s of 60 fps video plus two AAC tracks; bounds writer backlog memory to roughly 35 MB.
@@ -125,6 +127,47 @@ pub struct Shared {
     pub last_error: Mutex<Option<String>>,
     replay_pressure_reported: AtomicBool,
     stop: AtomicBool,
+    switch: Mutex<Switch>,
+    /// `Switch::wanted` holds something new.
+    switch_wanted: AtomicBool,
+    return_with_game: AtomicBool,
+    keep_after_game: AtomicBool,
+}
+
+/// What a running capture of a game can show instead of it.
+#[derive(Clone)]
+pub struct SecondView {
+    pub source: Source,
+    /// The window whose closing ends this view.
+    pub window: Option<isize>,
+    /// Named in the status and in notifications.
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchState {
+    pub can_switch: bool,
+    /// Label of the second source while it is captured.
+    pub second: Option<String>,
+    /// A change was asked for and the new source has not delivered a picture yet.
+    pub switching: bool,
+}
+
+enum Wanted {
+    Second(SecondView),
+    Game,
+    /// The source that is shown: gives up a change.
+    Shown,
+}
+
+/// The switch as commands and status see it; the session's thread carries it out.
+struct Switch {
+    wanted: Option<Wanted>,
+    /// The source that is captured now.
+    live: Source,
+    second: Option<String>,
+    switching: bool,
+    game_closed: bool,
 }
 
 // CaptureInfo's ffmpeg parameters are written once (OnceLock) and only cloned afterwards; every
@@ -373,6 +416,70 @@ impl TalkRule {
 const TALK_TAIL: Duration = Duration::from_millis(250);
 
 impl Session {
+    /// Shows `second` in the capture of a game with its first picture; replay, recording and audio go on.
+    pub fn show_second(&self, second: SecondView) -> Result<(), String> {
+        if !matches!(self.shared.source, Source::Window(_)) {
+            return Err("only the capture of a game can change its source".into());
+        }
+        let mut switch = self.shared.switch.lock().map_err(|_| "switch lock")?;
+        if switch.game_closed {
+            return Err("the game has closed".into());
+        }
+        // Naming what is shown cancels a change that is still waiting.
+        switch.switching = switch.second.is_none() || !same_source(switch.live, second.source);
+        switch.wanted = Some(Wanted::Second(second));
+        self.shared.switch_wanted.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Cancels a change back to the game: the second source that is shown stays.
+    pub fn keep_second(&self) -> Result<(), String> {
+        let mut switch = self.shared.switch.lock().map_err(|_| "switch lock")?;
+        switch.switching = false;
+        switch.wanted = Some(Wanted::Shown);
+        self.shared.switch_wanted.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// Shows the game again, or cancels a change to the second source.
+    pub fn show_game(&self) -> Result<(), String> {
+        let mut switch = self.shared.switch.lock().map_err(|_| "switch lock")?;
+        if switch.game_closed {
+            return Err("the game has closed".into());
+        }
+        switch.switching = switch.second.is_some();
+        switch.wanted = Some(Wanted::Game);
+        self.shared.switch_wanted.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn set_switch_rules(&self, return_with_game: bool, keep_after_game: bool) {
+        let shared = &self.shared;
+        (shared.return_with_game).store(return_with_game, Ordering::Relaxed);
+        (shared.keep_after_game).store(keep_after_game, Ordering::Relaxed);
+    }
+
+    pub fn switch_state(&self) -> SwitchState {
+        let game = matches!(self.shared.source, Source::Window(_));
+        self.shared.switch.lock().map_or(
+            SwitchState {
+                can_switch: false,
+                second: None,
+                switching: false,
+            },
+            |switch| SwitchState {
+                can_switch: game && !switch.game_closed,
+                second: switch.second.clone(),
+                switching: switch.switching,
+            },
+        )
+    }
+
+    /// What is captured now: the source of the session or the second one.
+    pub fn live_source(&self) -> Source {
+        (self.shared.switch.lock()).map_or(self.shared.source, |switch| switch.live)
+    }
+
     pub fn set_talk(&self, rule: TalkRule) {
         self.shared.talk.store(rule.encode(), Ordering::Relaxed);
     }
@@ -424,6 +531,16 @@ impl Session {
             last_error: Mutex::new(None),
             replay_pressure_reported: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            switch: Mutex::new(Switch {
+                wanted: None,
+                live: source,
+                second: None,
+                switching: false,
+                game_closed: false,
+            }),
+            switch_wanted: AtomicBool::new(false),
+            return_with_game: AtomicBool::new(false),
+            keep_after_game: AtomicBool::new(false),
         });
         let (ready_sender, ready) = sync_channel(1);
         let worker = shared.clone();
@@ -578,11 +695,76 @@ impl Drop for Session {
     }
 }
 
+fn same_source(a: Source, b: Source) -> bool {
+    match (a, b) {
+        (Source::Window(a), Source::Window(b)) | (Source::Monitor(a), Source::Monitor(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Keeps the timestamps of a session rising when its source changes.
+struct Clock {
+    last: i64,
+    /// The next frame must not be earlier.
+    floor: i64,
+}
+
+impl Clock {
+    const INTERVAL: i64 = 10_000_000 / FPS as i64;
+
+    fn new() -> Self {
+        Self {
+            last: i64::MIN,
+            floor: i64::MIN,
+        }
+    }
+
+    /// The first frame of a source is always used: a display that stands still sends no other.
+    fn first(&mut self, timestamp: i64) -> i64 {
+        self.last = timestamp.max(self.last.saturating_add(Self::INTERVAL));
+        self.floor = self.last + Self::INTERVAL / 2;
+        self.last
+    }
+
+    fn later(&mut self, timestamp: i64) -> bool {
+        let rises = timestamp > self.last && timestamp >= self.floor;
+        if rises {
+            self.last = timestamp;
+        }
+        rises
+    }
+}
+
+/// Above the 2 s of the encoder's own key frames, so that steady video never reaches it.
+const KEY_FRAME_LIMIT: i64 = 25_000_000;
+
+fn qpc_100ns() -> i64 {
+    let (mut counter, mut frequency) = (0, 0);
+    // Cannot fail on any supported Windows version.
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut counter);
+        let _ = QueryPerformanceFrequency(&mut frequency);
+    }
+    (i128::from(counter) * 10_000_000 / i128::from(frequency.max(1))) as i64
+}
+
 struct Video {
     shared: Arc<Shared>,
+    clock: Clock,
+    /// Time of the last key frame, submitted or finished.
+    key_frame: i64,
+    /// Number of the feed whose frames are recorded.
+    live: u32,
+    /// A feed that takes over with its first frame, and the colour stage for it.
+    next: Option<(u32, Input)>,
+    /// What went wrong in a WGC callback; ends the session.
+    error: Option<String>,
     encoder: NvencEncoder,
     /// Brings frames into the form that is recorded, SDR or HDR.
     input: Input,
+    /// That of the game's hook while another source is live: it knows what the game's 10-bit frames are, and
+    /// finding out again would hold up the capture.
+    hook_input: Option<Input>,
     converter: Option<(u32, u32, VideoConverter)>,
     /// Instead of `converter` in an HDR session.
     p010: Option<P010Converter>,
@@ -595,6 +777,35 @@ struct Video {
 unsafe impl Send for Video {}
 
 impl Video {
+    /// Whether frames of this feed are recorded; the first one of the next feed takes over.
+    fn admit(&mut self, feed: u32) -> bool {
+        if self.live == feed {
+            return true;
+        }
+        match self.next.take_if(|(next, _)| *next == feed) {
+            Some((_, input)) => {
+                self.take_over(feed, input);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn take_over(&mut self, feed: u32, mut input: Input) {
+        input.set_hdr(self.encoder.hdr());
+        let old = std::mem::replace(&mut self.input, input);
+        if old.of_hook() {
+            self.hook_input = Some(old);
+        }
+        self.live = feed;
+        self.next = None;
+        // They hold textures of the old source.
+        self.converter = None;
+        if let Some(p010) = &mut self.p010 {
+            p010.forget_inputs();
+        }
+    }
+
     fn submit(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -632,7 +843,7 @@ impl Video {
                 .as_ref()
                 .is_none_or(|(w, h, _)| (*w, *h) != (width, height))
         {
-            // Source resize: same encoder size, the video processor rescales.
+            // Source resize: same encoder size, the video processor fits the picture into it.
             self.converter = Some((
                 width,
                 height,
@@ -655,6 +866,29 @@ impl Video {
             converter.convert(texture, &output)?;
         }
         crate::stats::mark("3_converted", timestamp_100ns);
+        self.encode(timestamp_100ns)
+    }
+
+    /// Windows sends no pictures of a source that stands still. Its last one again, once a second and when a
+    /// recording waits for its first: otherwise the recording starts late, and the replay loses its key frames.
+    fn repeat_if_still(&mut self) -> Result<(), String> {
+        // A little in the past, so that a picture that is just arriving is not older.
+        let now = qpc_100ns() - 1_000_000;
+        let waiting = self.shared.force_idr.load(Ordering::Acquire)
+            || (self.shared.record_request.lock())
+                .is_ok_and(|request| request.as_ref().is_some_and(|r| r.idr_sequence.is_none()));
+        let silence = if waiting { Clock::INTERVAL } else { 10_000_000 };
+        // Before the first picture there is nothing to repeat.
+        if self.clock.last == i64::MIN || now - self.clock.last < silence || !self.clock.later(now)
+        {
+            return Ok(());
+        }
+        self.encoder.repeat_input();
+        self.encode(now)
+    }
+
+    /// Submits the encoder's input surface.
+    fn encode(&mut self, timestamp_100ns: i64) -> Result<(), String> {
         // A new recording request forces an IDR on this frame and remembers its sequence (K).
         let mut force = self.shared.force_idr.swap(false, Ordering::AcqRel);
         if let Some(request) = self
@@ -668,6 +902,11 @@ impl Video {
             request.idr_sequence = Some(self.encoder.next_sequence());
             force = true;
         }
+        // The encoder counts pictures, not time: a source that seldom changes would get no key frame for minutes.
+        force |= timestamp_100ns - self.key_frame > KEY_FRAME_LIMIT;
+        if force {
+            self.key_frame = timestamp_100ns;
+        }
         let packets =
             self.encoder
                 .encode(timestamp_100ns / 10, 1_000_000 / i64::from(FPS), force)?;
@@ -679,6 +918,9 @@ impl Video {
     fn deliver(&mut self, packets: Vec<EncodedPacket>) -> Result<(), String> {
         for packet in packets {
             crate::stats::mark("5_completed", packet.meta.pts * 10);
+            if packet.meta.keyframe {
+                self.key_frame = self.key_frame.max(packet.meta.pts * 10);
+            }
             self.shared.encoded_frames.fetch_add(1, Ordering::Relaxed);
             let request = {
                 let mut pending = self
@@ -761,7 +1003,7 @@ fn run(
             Err(error) => return Err(error),
         }
     }
-    run_wgc(shared, source, window, audio, ready)
+    run_wgc(shared, source, window, backend, audio, ready)
 }
 
 fn run_hook(
@@ -810,287 +1052,43 @@ fn run_hook(
     )?;
     let audio_workers = start_audio(shared, audio, &video)?;
     let _ = ready.try_send(Ok(()));
-    let mut result = video.submit(
-        &first.texture,
-        first.width,
-        first.height,
-        first.timestamp_100ns,
-    );
-    let mut last_frame = first.timestamp_100ns;
-    let mut faults = FaultWatch::new(source.producer_faults().0, Instant::now());
-    let mut fallback_failed = false;
-    while result.is_ok() && !shared.stop.load(Ordering::Acquire) {
-        if source.process_exited() {
-            shared.note("the captured process exited");
-            break;
-        }
-        let frame = source.next_frame(video.encoder.device(), video.encoder.context(), 50);
-        let (count, code) = source.producer_faults();
-        let lost = faults.lost(matches!(frame, Ok(Some(_))), count, Instant::now());
-        result = match frame {
-            Ok(Some(frame)) => {
-                last_frame = frame.timestamp_100ns;
-                video.submit(
-                    &frame.texture,
-                    frame.width,
-                    frame.height,
-                    frame.timestamp_100ns,
-                )
-            }
-            Ok(None) => video.collect_finished(),
-            Err(error) => Err(error),
-        };
-        if !lost || result.is_err() {
-            continue;
-        }
-        let why = format!("the game's new swapchain cannot be captured directly (0x{code:08X})");
-        let opened = match backend {
-            Backend::Auto => WgcFallback::open(&video, pid, target),
-            _ => Err("only the hook was asked for".to_owned()),
-        };
-        match opened {
-            // shortcut: Windows' capture then stays until the capture ends, also when the game
-            // returns to a swapchain that the hook could take.
-            Ok(fallback) => {
-                shared.report(format!("{why}; using WGC"));
-                drop(source);
-                return fallback.run(shared, video, audio_workers, last_frame);
-            }
-            // Minimised, or between two windows: the next faults try again.
-            Err(error) if !fallback_failed => {
-                fallback_failed = true;
-                shared.report(format!("{why}, nor by Windows yet ({error})"));
-            }
-            Err(_) => {}
-        }
-    }
-    let flushed = video.finish();
-    let audio_result = audio_workers.finish();
-    result?;
-    flushed?;
-    audio_result
-}
-
-/// Tells a producer that can no longer capture the game from one that only rebuilds its slots.
-struct FaultWatch {
-    count: u32,
-    /// Polls that found new faults since the last frame. Not the faults themselves: an engine that
-    /// was held up for seconds finds several at once and may still get a frame next.
-    strikes: u32,
-    since: Instant,
-}
-
-impl FaultWatch {
-    const SILENCE: Duration = Duration::from_secs(1);
-
-    fn new(count: u32, now: Instant) -> Self {
-        Self {
-            count,
-            strikes: 0,
-            since: now,
-        }
-    }
-
-    /// Called after every poll. A lasting fault is repeated by every producer (the hook every second,
-    /// the Vulkan layer four times a second); a game that only pauses has none. Starts anew when true.
-    fn lost(&mut self, frame: bool, count: u32, now: Instant) -> bool {
-        if frame {
-            *self = Self::new(count, now);
-            return false;
-        }
-        if count != self.count {
-            self.count = count;
-            self.strikes += 1;
-        }
-        let lost = self.strikes >= 2 && now.duration_since(self.since) >= Self::SILENCE;
-        if lost {
-            *self = Self::new(count, now);
-        }
-        lost
-    }
-}
-
-/// Windows' capture, taking over a session whose hook stopped delivering: the encoder, the replay
-/// and a running recording go on.
-struct WgcFallback {
-    // Closed before the apartment is left.
-    wgc: WgcSource,
-    source: Source,
-    window: isize,
-    display: Display,
-    _winrt: WinRtGuard,
-}
-
-impl WgcFallback {
-    fn open(video: &Video, pid: u32, target: Source) -> Result<Self, String> {
-        let known = match target {
-            Source::Window(window) => Some(window),
-            Source::Monitor(_) => None,
-        };
-        // The game may have replaced its window along with the swapchain.
-        let window = crate::targets::shown_window(pid, known)
-            .ok_or_else(|| "the game shows no window".to_owned())?;
-        let source = Source::Window(window);
-        let winrt = enter_winrt()?;
-        let display = display_of(source);
-        Ok(Self {
-            wgc: WgcSource::open(video.encoder.d3d(), source, display.hdr)?,
-            source,
-            window,
-            display,
-            _winrt: winrt,
-        })
-    }
-
-    fn run(
-        self,
-        shared: &Arc<Shared>,
-        mut video: Video,
-        audio: AudioWorkers,
-        last_frame: i64,
-    ) -> Result<(), String> {
-        let hdr = video.encoder.hdr();
-        video.input = Input::new(self.source, Origin::Wgc, self.display);
-        video.input.set_hdr(hdr);
-        deliver_wgc(
-            shared,
-            self.wgc,
-            self.source,
-            Some(self.window),
-            self.display,
-            Arc::new(Mutex::new(video)),
-            audio,
-            last_frame,
-            None,
-        )
-    }
+    let stamp = video.clock.first(first.timestamp_100ns);
+    // A failure ends the session in `Stage::run`, which also ends the audio.
+    video.error = video
+        .submit(&first.texture, first.width, first.height, stamp)
+        .err();
+    let game = Game::new(pid, target, backend, Some(choice));
+    let video = Arc::new(Mutex::new(video));
+    Stage::new(shared, video, Feed::hook(source), game).run(audio_workers)
 }
 
 fn run_wgc(
     shared: &Arc<Shared>,
     source: Source,
     window: Option<isize>,
+    backend: Backend,
     audio: AudioProfile,
     ready: &SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
     let _winrt = enter_winrt()?;
     let d3d = D3d11::new_nvidia()?;
     let display = display_of(source);
-    let source_wgc = WgcSource::open(&d3d, source, display.hdr)?;
-    let (width, height) = (source_wgc.width, source_wgc.height);
+    let mut wgc = WgcSource::open(&d3d, source, display.hdr)?;
+    let size = (wgc.width, wgc.height);
     let input = Input::new(source, Origin::Wgc, display);
-    let video = Arc::new(Mutex::new(start_video(
-        shared,
-        d3d,
-        input,
-        None,
-        (width, height),
-    )?));
+    let video = Arc::new(Mutex::new(start_video(shared, d3d, input, None, size)?));
     let audio_workers = start_audio(shared, audio, &*video.lock().map_err(|_| "video lock")?)?;
-    deliver_wgc(
-        shared,
-        source_wgc,
-        source,
-        window,
-        display,
-        video,
-        audio_workers,
-        i64::MIN,
-        Some(ready),
-    )
-}
-
-/// Records from Windows' capture until the session ends. Frames up to `after` are left out: the
-/// encoder already has later ones.
-#[allow(clippy::too_many_arguments)]
-fn deliver_wgc(
-    shared: &Arc<Shared>,
-    mut source_wgc: WgcSource,
-    source: Source,
-    window: Option<isize>,
-    mut display: Display,
-    video: Arc<Mutex<Video>>,
-    audio_workers: AudioWorkers,
-    after: i64,
-    ready: Option<&SyncSender<Result<(), String>>>,
-) -> Result<(), String> {
-    let error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let callback_video = video.clone();
-    let callback_error = error.clone();
-    let mut pacer: Option<FramePacer> = None;
-    source_wgc.start(move |texture, w, h, timestamp| {
-        if timestamp <= after {
-            return;
-        }
-        let Some(stamp) = pacer
-            .get_or_insert_with(|| FramePacer::new(FPS, timestamp))
-            .select_grid(timestamp)
-        else {
-            return;
-        };
-        let Ok(mut video) = callback_video.lock() else {
-            return;
-        };
-        if let Err(submit_error) = video.submit(texture, w, h, stamp) {
-            if let Ok(mut slot) = callback_error.lock() {
-                slot.get_or_insert(submit_error);
-            }
-        }
-    })?;
+    stage::start_wgc(&mut wgc, &video, stage::FIRST)?;
     shared.set_backend("wgc");
-    if !source_wgc.min_update_interval {
+    if !wgc.min_update_interval {
         shared.note("WGC MinUpdateInterval unavailable; rational QPC pacing only");
     }
-    if let Some(ready) = ready {
-        let _ = ready.try_send(Ok(()));
-    }
-    let mut checked = Instant::now();
-    while !shared.stop.load(Ordering::Acquire) {
-        if error.lock().is_ok_and(|error| error.is_some()) {
-            break;
-        }
-        // WGC just stops delivering frames when its window goes away.
-        if window.is_some_and(|window| !unsafe { IsWindow(Some(HWND(window as *mut _))) }.as_bool())
-        {
-            shared.note("the captured window closed");
-            break;
-        }
-        // Games and users switch HDR while a capture runs, and windows move between displays.
-        if checked.elapsed() >= Duration::from_secs(2) {
-            checked = Instant::now();
-            let now = display_of(source);
-            if now != display {
-                display = now;
-                source_wgc.set_hdr(now.hdr);
-                if let Ok(mut video) = video.lock() {
-                    video.input.set_display(now);
-                }
-            }
-        }
-        let collected = video
-            .lock()
-            .map_err(|_| "video lock poisoned".to_owned())
-            .and_then(|mut video| video.collect_finished());
-        if let Err(collect_error) = collected {
-            if let Ok(mut slot) = error.lock() {
-                slot.get_or_insert(collect_error);
-            }
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    drop(source_wgc);
-    let flushed = video
-        .lock()
-        .map_err(|_| "video lock poisoned".to_owned())?
-        .finish();
-    let audio_result = audio_workers.finish();
-    flushed?;
+    let _ = ready.try_send(Ok(()));
+    let game = Game::new(shared.pid, source, backend, None);
+    let result =
+        Stage::new(shared, video, Feed::wgc(wgc, source, window, display), game).run(audio_workers);
     crate::stats::report();
-    if let Some(error) = error.lock().map_err(|_| "error lock")?.take() {
-        return Err(error);
-    }
-    audio_result
+    result
 }
 
 fn start_video(
@@ -1135,8 +1133,14 @@ fn start_video(
         .map_err(|error| error.to_string())?;
     Ok(Video {
         shared: shared.clone(),
+        clock: Clock::new(),
+        key_frame: 0,
+        live: stage::FIRST,
+        next: None,
+        error: None,
         encoder,
         input,
+        hook_input: None,
         converter: None,
         p010,
         width,
@@ -1543,28 +1547,24 @@ mod tests {
     }
 
     #[test]
-    fn only_repeated_faults_without_a_frame_end_the_hook() {
-        let start = Instant::now();
-        let at = |ms| start + Duration::from_millis(ms);
-        // A game that pauses has no faults, however long it takes.
-        let mut watch = FaultWatch::new(3, start);
-        assert!(!watch.lost(false, 3, at(60_000)));
-        // One rebuild: a fault, then frames again. The next rebuild starts from nothing.
-        assert!(!watch.lost(false, 4, at(60_050)));
-        assert!(!watch.lost(true, 4, at(61_000)));
-        assert!(!watch.lost(false, 5, at(63_000)));
-        // Several faults found at once are one sighting; the same count again is none.
-        let mut watch = FaultWatch::new(0, start);
-        assert!(!watch.lost(false, 7, at(5_000)));
-        assert!(!watch.lost(false, 7, at(6_000)));
-        // Lasting faults, but never within the first second.
-        let mut watch = FaultWatch::new(0, start);
-        assert!(!watch.lost(false, 1, at(250)));
-        assert!(!watch.lost(false, 2, at(500)));
-        assert!(watch.lost(false, 2, at(1_000)));
-        // If nothing could take over, it asks again only after new faults.
-        assert!(!watch.lost(false, 2, at(9_000)));
-        assert!(!watch.lost(false, 3, at(9_250)));
-        assert!(watch.lost(false, 4, at(9_500)));
+    fn timestamps_rise_across_a_change_of_source() {
+        let step = Clock::INTERVAL;
+        let mut clock = Clock::new();
+        assert_eq!(clock.first(1_000_000), 1_000_000);
+        assert!(clock.later(1_000_000 + step) && !clock.later(1_000_000 + step));
+        let last = clock.last;
+        // The only picture of a still display is older than the game's last one.
+        assert_eq!(clock.first(500_000), last + step);
+        // Its next ones count once they are a fair distance after it.
+        assert!(!clock.later(last + step) && !clock.later(last + step + 10_000));
+        assert!(clock.later(last + 2 * step));
+        let last = clock.last;
+        assert_eq!(clock.first(last + 5 * step), last + 5 * step);
+    }
+
+    #[test]
+    fn sources_are_the_same_only_within_their_kind() {
+        assert!(same_source(Source::Monitor(1), Source::Monitor(1)));
+        assert!(!same_source(Source::Monitor(1), Source::Window(1)));
     }
 }

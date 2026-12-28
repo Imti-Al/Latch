@@ -33,6 +33,13 @@ pub enum ControlCommand {
     SetCaptureTarget {
         target: CaptureTarget,
     },
+    /// Shows the second source (`EngineConfig::source_switch`) in the running capture of a game, or the
+    /// game again. Replay, recording and audio go on. Answered at once; the change follows with the
+    /// first picture of the new source (`EngineStatus::second_source`). Naming the source that is
+    /// already shown cancels a change that is still waiting.
+    SwitchSource {
+        second: bool,
+    },
     /// Monitors and windows a target can name; answered in `ControlResponse::sources`.
     ListCaptureSources,
     /// Audio endpoints a source can be set to; answered in `ControlResponse::audio_devices`.
@@ -203,6 +210,26 @@ pub struct EngineStatus {
     pub replay_bytes: u64,
     pub dropped_capture_frames: u64,
     pub last_error: Option<String>,
+    /// Full path of the last replay, recording or screenshot saved since the engine started. The
+    /// file may be gone by now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_saved: Option<String>,
+    /// The running capture can change to a second source (`ControlCommand::SwitchSource`).
+    #[serde(default)]
+    pub can_switch_source: bool,
+    /// Label of the second source while it is captured instead of the game, e.g. "Display 2".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_source: Option<String>,
+    /// A change was asked for and the new source has not delivered a picture yet.
+    #[serde(default)]
+    pub switching_source: bool,
+}
+
+impl EngineStatus {
+    /// What is captured now, by name: the second source, else the program.
+    pub fn captured(&self) -> Option<&str> {
+        self.second_source.as_deref().or(self.executable.as_deref())
+    }
 }
 
 #[cfg(test)]

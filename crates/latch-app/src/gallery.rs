@@ -25,7 +25,7 @@ use crate::selection::Selection;
 use crate::trim::clip_source;
 use crate::{
     App, DetailRow, Editor, FileRow, FolderEntry, InfoRow, Library, LibraryRow, Opening, Theme,
-    app_window, editor, refill, settings, shell,
+    app_window, editor, refill, settings, share, shell,
 };
 
 /// A changed file gets a new picture and length.
@@ -1178,6 +1178,10 @@ fn act(ui: &App, index: i32, action: &str) {
         (_, []) => {}
         ("favourite", files) => favour(ui, files),
         ("delete", files) => ask_delete(ui, files),
+        ("share", files) => {
+            let ready = files.iter().filter(|file| !file.busy);
+            share::ask(ui, ready.map(|file| file.path.clone()).collect());
+        }
         ("export", files) if files.len() > 1 || index == -2 => ask_export(ui, files),
         (action, [file, ..]) => act_on_file(ui, file.clone(), action),
     }

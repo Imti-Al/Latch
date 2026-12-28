@@ -6,6 +6,7 @@
 //! frame notification never stalls retry.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use latch_hook::{
@@ -286,26 +287,41 @@ pub struct HookSource {
     delivered_first: bool,
 }
 
-// Used only by the capture worker thread that owns it.
+// Used by one thread at a time: the one that attached it, then the capture worker.
 unsafe impl Send for HookSource {}
 
 impl HookSource {
     /// Injects the hook and waits until the game has presented once (a generation is published).
     pub fn attach(pid: u32, dll: &Path, timeout: Duration) -> Result<Self, String> {
-        Self::attach_inner(pid, Some(dll), timeout, None, 0)
+        Self::attach_while(&AtomicBool::new(true), pid, Some(dll), timeout)
     }
 
     /// Requests capture from an already-loaded Vulkan layer; this path never injects a DLL.
     pub fn attach_vulkan(pid: u32, timeout: Duration) -> Result<Self, String> {
+        Self::attach_while(&AtomicBool::new(true), pid, None, timeout)
+    }
+
+    /// `attach` with a `dll`, `attach_vulkan` without; gives up soon after `wanted` turns false.
+    pub fn attach_while(
+        wanted: &AtomicBool,
+        pid: u32,
+        dll: Option<&Path>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
+        if dll.is_some() {
+            return Self::attach_inner(wanted, pid, dll, timeout, None, 0);
+        }
         // Faults of an earlier capture say nothing about this one: the layer repeats lasting ones.
         let old_faults = producer_fault(pid).map_or(0, |(faults, _)| faults);
         let request =
             unsafe { CreateEventW(None, true, false, &HSTRING::from(vulkan_request_name(pid))) }
                 .map_err(|error| format!("Vulkan capture request: {error}"))?;
-        Self::attach_inner(pid, None, timeout, Some(VulkanRequest(request)), old_faults)
+        let request = Some(VulkanRequest(request));
+        Self::attach_inner(wanted, pid, None, timeout, request, old_faults)
     }
 
     fn attach_inner(
+        wanted: &AtomicBool,
         pid: u32,
         dll: Option<&Path>,
         timeout: Duration,
@@ -338,6 +354,12 @@ impl HookSource {
         .map_err(|error| format!("OpenProcess({pid}) for capture: {error}"))?;
         let deadline = Instant::now() + timeout;
         loop {
+            if !wanted.load(Ordering::Acquire) {
+                unsafe {
+                    let _ = CloseHandle(process);
+                }
+                return Err("no longer wanted".into());
+            }
             match Self::open(process, pid) {
                 Ok(Some(mut source)) => {
                     source.request = request;
@@ -569,7 +591,21 @@ impl HookSource {
         context: &ID3D11DeviceContext,
         timeout_ms: u32,
     ) -> Result<Option<HookFrame>, String> {
+        self.wait(timeout_ms);
+        self.drain(device, context)
+    }
+
+    /// Waits up to `timeout_ms` for a frame signal; the context is not used.
+    pub fn wait(&self, timeout_ms: u32) {
         unsafe { WaitForSingleObject(self.event, timeout_ms) };
+    }
+
+    /// `next_frame` without the wait.
+    pub fn drain(
+        &mut self,
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+    ) -> Result<Option<HookFrame>, String> {
         self.drain_perf();
         let control = unsafe { &*self.control };
         for (index, slot) in control.slots.iter().enumerate() {

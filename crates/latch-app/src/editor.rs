@@ -20,7 +20,7 @@ use crate::trim::{self, Mp4, Target};
 use crate::waveform::{self, Colours, Waveform};
 use crate::{
     App, Editor, PLAYER_PAGE, PartRow, Theme, TrackRow, gallery, library, model, refill, settings,
-    shell,
+    share, shell,
 };
 
 /// How a recording is opened.
@@ -85,7 +85,7 @@ struct Export {
     delay: slint::Timer,
     /// Storing `true` stops the look at the recording that is running.
     looking: Arc<AtomicBool>,
-    saved: PathBuf,
+    saved: Vec<PathBuf>,
 }
 
 /// Where the finished files are reported.
@@ -94,6 +94,14 @@ struct Report {
     id: u64,
     version: u64,
     seconds: f64,
+}
+
+/// What follows when the files are saved.
+enum After {
+    /// They are reported, in the panel or as a note.
+    Report(Option<Report>),
+    /// Gets the new files if all of them could be saved.
+    Share(Box<dyn FnOnce(&App, Vec<PathBuf>) + Send>),
 }
 
 /// A file to save.
@@ -110,7 +118,7 @@ thread_local! {
     static EXPORT: RefCell<Export> = RefCell::default();
     /// Waits until an edit stays the same for a moment.
     static STORING: slint::Timer = slint::Timer::default();
-    /// Set while files are being saved; storing `true` cancels it.
+    /// Set while files are being saved or sent; storing `true` cancels it.
     static SAVING: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
@@ -896,14 +904,35 @@ fn export(ui: &App) {
         };
         (jobs.collect(), report)
     });
-    save(ui, jobs, Some(report));
+    save(ui, jobs, After::Report(Some(report)));
 }
 
 /// Exports whole recordings chosen in the library, each to an MP4 of its own.
 pub fn export_files(ui: &App, files: Vec<PathBuf>, limit: &str) -> Result<(), String> {
+    let jobs = whole_files(files, ui.get_export_merged(), plan::limit(limit)?);
+    save(ui, jobs, After::Report(None));
+    Ok(())
+}
+
+/// Makes MP4s that any chat can play of whole recordings; `then` gets them in the same order.
+pub fn make_mp4s(
+    ui: &App,
+    files: Vec<PathBuf>,
+    limit: Option<u64>,
+    then: impl FnOnce(&App, Vec<PathBuf>) + Send + 'static,
+) {
+    // Chats play only the first track.
+    save(
+        ui,
+        whole_files(files, true, limit),
+        After::Share(Box::new(then)),
+    );
+}
+
+fn whole_files(files: Vec<PathBuf>, merge_audio: bool, limit: Option<u64>) -> Vec<Job> {
     let target = Target::Mp4(Mp4 {
-        merge_audio: ui.get_export_merged(),
-        limit: plan::limit(limit)?,
+        merge_audio,
+        limit,
         h264: true,
         ..Default::default()
     });
@@ -914,25 +943,50 @@ pub fn export_files(ui: &App, files: Vec<PathBuf>, limit: &str) -> Result<(), St
         target,
         name: None,
     });
-    save(ui, jobs.collect(), None);
-    Ok(())
+    jobs.collect()
 }
 
-/// Saves the files one after the other on their own thread. It goes on when the player is left.
-fn save(ui: &App, jobs: Vec<Job>, report: Option<Report>) {
-    if jobs.is_empty() || SAVING.with_borrow(Option::is_some) {
-        return;
+/// Shows that files are being saved or sent, unless that is going on already. Storing `true` in the result
+/// cancels it.
+pub fn begin(ui: &App, text: &str, sending: bool) -> Option<Arc<AtomicBool>> {
+    if SAVING.with_borrow(Option::is_some) {
+        return None;
     }
     let cancelled = Arc::new(AtomicBool::new(false));
     SAVING.set(Some(cancelled.clone()));
+    show_progress(ui, 0.0, text);
     let view = ui.global::<Editor>();
-    view.set_progress(0.0);
-    view.set_saving_text("Exporting 0 %".into());
+    view.set_sending(sending);
     view.set_saving(true);
-    view.set_saved(false);
-    view.set_failure("".into());
     ui.set_notice("".into());
     ui.set_note("".into());
+    Some(cancelled)
+}
+
+pub fn show_progress(ui: &App, share: f32, text: &str) {
+    let view = ui.global::<Editor>();
+    view.set_progress(share);
+    view.set_saving_text(text.into());
+}
+
+pub fn end(ui: &App) {
+    SAVING.set(None);
+    ui.global::<Editor>().set_saving(false);
+}
+
+/// Saves the files one after the other on their own thread. It goes on when the player is left.
+fn save(ui: &App, jobs: Vec<Job>, after: After) {
+    if jobs.is_empty() {
+        return;
+    }
+    let Some(cancelled) = begin(ui, "Exporting 0 %", false) else {
+        return;
+    };
+    if matches!(after, After::Report(_)) {
+        let view = ui.global::<Editor>();
+        view.set_saved(false);
+        view.set_failure("".into());
+    }
     let weak = ui.as_weak();
     std::thread::spawn(move || {
         // One bad recording must not keep the others from being saved.
@@ -948,11 +1002,7 @@ fn save(ui: &App, jobs: Vec<Job>, report: Option<Report>) {
                     1 => format!("Exporting {percent} %"),
                     _ => format!("File {} of {count}, {percent} %", number + 1),
                 };
-                let _ = weak.upgrade_in_event_loop(move |ui| {
-                    let view = ui.global::<Editor>();
-                    view.set_progress(share);
-                    view.set_saving_text(text.into());
-                });
+                let _ = weak.upgrade_in_event_loop(move |ui| show_progress(&ui, share, &text));
             };
             let name = job.name.as_deref();
             match trim::save(
@@ -974,13 +1024,22 @@ fn save(ui: &App, jobs: Vec<Job>, report: Option<Report>) {
             }
         }
         let _ = weak.upgrade_in_event_loop(move |ui| {
-            SAVING.set(None);
-            ui.global::<Editor>().set_saving(false);
+            end(&ui);
             let failure = failure.map(|error| match saved.len() {
                 0 => error,
                 done => format!("{done} of {count} files were saved. {error}"),
             });
-            show_saved(&ui, &saved, failure, report);
+            match (after, failure) {
+                (After::Report(report), failure) => show_saved(&ui, &saved, failure, report),
+                (After::Share(_), Some(error)) => ui.set_notice(error.into()),
+                // Cancelled when the last file was as good as finished.
+                (After::Share(_), None) if cancelled.load(Ordering::Relaxed) => {
+                    ui.set_notice("Sharing was cancelled.".into());
+                }
+                (After::Share(then), None) => {
+                    then(&ui, saved.into_iter().map(|file| file.path).collect());
+                }
+            }
             gallery::refresh(&ui.as_weak());
         });
     });
@@ -989,8 +1048,9 @@ fn save(ui: &App, jobs: Vec<Job>, report: Option<Report>) {
 /// In the panel, if it still shows what was saved; else as a note.
 fn show_saved(ui: &App, saved: &[trim::Saved], failure: Option<String>, report: Option<Report>) {
     let view = ui.global::<Editor>();
-    if let Some(first) = saved.first() {
-        EXPORT.with_borrow_mut(|export| export.saved = first.path.clone());
+    if !saved.is_empty() {
+        let paths = saved.iter().map(|file| file.path.clone()).collect();
+        EXPORT.with_borrow_mut(|export| export.saved = paths);
     }
     let same = report.filter(|report| {
         let now = PLAYING.with_borrow(|playing| (playing.id, playing.version));
@@ -1275,8 +1335,12 @@ pub fn connect(ui: &App) {
         });
     });
     on!(on_reveal_saved, |ui| {
+        let saved = EXPORT.with_borrow(|export| export.saved.first().cloned());
+        shell(&ui.as_weak(), saved, library::reveal);
+    });
+    on!(on_share_saved, |ui| {
         let saved = EXPORT.with_borrow(|export| export.saved.clone());
-        shell(&ui.as_weak(), Some(saved), library::reveal);
+        share::ask(&ui, saved);
     });
     view.on_clock(|seconds| {
         // Whole seconds that have passed, like the players people know.
@@ -1289,7 +1353,9 @@ pub fn connect(ui: &App) {
             running.is_some_and(|cancelled| !cancelled.load(Ordering::Relaxed))
         });
         if let (true, Some(ui)) = (saving, weak.upgrade()) {
-            ui.set_notice("A file is still being saved. Cancel it or wait to close Latch.".into());
+            ui.set_notice(
+                "A file is still being saved or sent. Cancel it or wait to close Latch.".into(),
+            );
             return slint::CloseRequestResponse::KeepWindowShown;
         }
         slint::CloseRequestResponse::HideWindow

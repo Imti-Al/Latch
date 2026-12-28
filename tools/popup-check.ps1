@@ -8,7 +8,7 @@ $work = "$root\artifacts\popup"; Remove-Item $work -Recurse -Force -ErrorAction 
 New-Item -ItemType Directory -Force "$work\appdata\Latch", "$work\out" | Out-Null
 $env:APPDATA = "$work\appdata"
 @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; audio = @{ system = $false; microphone = $false }
-   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15' } } |
+   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; open_popup = 'Ctrl+Shift+F18' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing, UIAutomationClient, UIAutomationTypes
 Add-Type -Namespace Z -Name W -MemberDefinition @"
@@ -91,6 +91,30 @@ check 'reopens' ($null -ne (popup))
 [void][Z.W]::SetForegroundWindow([Z.W]::FindWindowW('Shell_TrayWnd', [NullString]::Value)); Start-Sleep 2
 check 'losing focus closes it' ($null -eq (popup))
 check 'engine untouched by popup open/close' ((& $engine --status | ConvertFrom-Json).status.recording)
+
+# The engine closes it with WM_CLOSE (its shortcut toggles the popup).
+click-tray; Start-Sleep 3
+[void][Z.W]::PostMessageW([Z.W]::FindWindowW([NullString]::Value, 'Latch Popup'), 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1.5
+check 'closing its window ends the popup' ($null -eq (popup))
+
+# Its shortcut opens it, and closes the open one.
+function press-shortcut {
+    foreach ($up in 0, 2) { foreach ($vk in 0x11, 0x10, 0x81) { [Z.W]::keybd_event($vk, 0, $up, [UIntPtr]::Zero) } }
+}
+press-shortcut; Start-Sleep 3
+check 'the shortcut opens the popup with the focus' ($null -ne (popup) -and [Z.W]::GetForegroundWindow() -eq [Z.W]::FindWindowW([NullString]::Value, 'Latch Popup'))
+press-shortcut; Start-Sleep 1.5
+check 'the shortcut again closes it' ($null -eq (popup))
+
+# After a saved recording the popup offers its folder. The button is not pressed: it would open Explorer.
+& $engine --stop | Out-Null; Start-Sleep 3
+click-tray; Start-Sleep 3
+$h = [Z.W]::FindWindowW([NullString]::Value, 'Latch Popup')
+$byName = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), 'Show in folder'
+$found = if ($h -ne [IntPtr]::Zero) { [Windows.Automation.AutomationElement]::FromHandle($h).FindFirst([Windows.Automation.TreeScope]::Descendants, $byName) }
+check 'a saved recording is offered with Show in folder' ($null -ne $found) "last_saved=$((& $engine --status | ConvertFrom-Json).status.last_saved)"
+shot 'popup-saved'
+[void][Z.W]::PostMessageW($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero); Start-Sleep 1.5
 
 # Foreground target armed from the popup: the popup is in front then, so the engine must use the
 # app that was in front before it (the test app), not refuse or pick a Latch window.

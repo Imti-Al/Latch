@@ -84,6 +84,8 @@ export global Editor {
     in property <bool> expected-warn;
     in property <string> export-text;
     in property <bool> saving;
+    /// What `saving` is about goes to Discord.
+    in property <bool> sending;
     in property <float> progress;
     in property <string> saving-text;
     in property <bool> saved;
@@ -151,6 +153,7 @@ export global Editor {
     callback cancel;
     callback again;
     callback reveal-saved;
+    callback share-saved;
 
     pure callback clock(float) -> string;
 

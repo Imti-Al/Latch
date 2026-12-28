@@ -1,5 +1,5 @@
 // The main sidebar: the areas of the app, the space used and the state of the capture.
-import { Button, ListRow, Press } from "../../latch-shared/ui/controls.slint";
+import { Bubble, Button, ListRow, Press } from "../../latch-shared/ui/controls.slint";
 import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
 import { Theme } from "../../latch-shared/ui/theme.slint";
 
@@ -88,6 +88,36 @@ component Dot inherits Rectangle {
     border-radius: 4px;
 }
 
+/// Changes between the game and the second source. Its words wrap: they are too long for one line.
+component SwitchButton inherits Press {
+    in property <bool> small;
+    /// There is something to know; small, the icon shows it.
+    in property <bool> noted;
+    height: max(Theme.control, content.preferred-height);
+    border-radius: Theme.radius;
+    border-width: 1px;
+    border-color: root.hover ? Theme.faint : Theme.line;
+    background: root.down ? Theme.pressed : Theme.raised;
+    content := HorizontalLayout {
+        padding: 6px;
+        alignment: root.small ? center : stretch;
+        if root.small: VerticalLayout { alignment: center; Icon { path: Icons.loop; tint: root.noted ? Theme.warning : Theme.text; } }
+        if !root.small: Text { text: root.text; color: Theme.text; font-size: Theme.font; wrap: word-wrap; min-width: 0px; horizontal-alignment: center; vertical-alignment: center; }
+    }
+}
+
+/// Stands for a note where there is no room for its words and no button to carry it.
+component NoteSign inherits Rectangle {
+    in property <string> text;
+    height: Theme.control;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    Icon { path: Icons.info; tint: Theme.warning; }
+    Tooltip {
+        Bubble { text: root.text; }
+    }
+}
+
 /// What is captured, with the buttons that are needed most.
 export component StateCard inherits Rectangle {
     in property <bool> small;
@@ -98,6 +128,13 @@ export component StateCard inherits Rectangle {
     in property <bool> capturing;
     in property <bool> recording;
     in property <bool> can-save;
+    /// Empty while there is nothing to switch.
+    in property <string> switch-action;
+    /// What is captured instead of the game.
+    in property <string> switch-note;
+    /// The window is too low for the note; it shows under the pointer instead.
+    in property <bool> short;
+    callback switch-source;
     callback start-engine;
     callback start-capture;
     callback save-replay;
@@ -113,6 +150,15 @@ export component StateCard inherits Rectangle {
     changed buttons => {
         if (root.holder != 0) { root.lost-focus(); }
         root.holder = 0;
+    }
+    /// Without an action the note is all that says a second source is still captured: it always shows.
+    property <bool> alone: root.online && root.switch-action == "" && root.switch-note != "";
+    property <bool> switchable: root.online && root.switch-action != "";
+    changed switchable => {
+        if (!root.switchable && root.holder == 5) {
+            root.lost-focus();
+            root.holder = 0;
+        }
     }
     height: content.preferred-height;
     border-radius: 8px;
@@ -143,6 +189,18 @@ export component StateCard inherits Rectangle {
         if root.online && !root.capturing: Button { text: "Start capture"; icon: Icons.play; small: root.small; changed has-keyboard => { root.held(2, self.has-keyboard); } clicked => { root.start-capture(); } }
         if root.online && root.capturing: Button { text: "Save replay"; icon: Icons.save; small: root.small; primary: true; enabled: root.can-save; changed has-keyboard => { root.held(3, self.has-keyboard); } clicked => { root.save-replay(); } }
         if root.online && root.capturing: Button { text: root.recording ? "Stop recording" : "Record"; icon: Icons.record; icon-colour: Theme.recording; small: root.small; changed has-keyboard => { root.held(4, self.has-keyboard); } clicked => { root.toggle-recording(); } }
+        if root.switchable: SwitchButton {
+            text: root.switch-action;
+            // Small or short, there is no room for the note.
+            hint: root.small || root.short ? root.switch-note : "";
+            accessible-label: root.switch-note == "" ? root.switch-action : root.switch-action + ". " + root.switch-note;
+            small: root.small;
+            noted: root.switch-note != "";
+            changed has-keyboard => { root.held(5, self.has-keyboard); }
+            clicked => { root.switch-source(); }
+        }
+        if root.alone && root.small: NoteSign { text: root.switch-note; }
+        if !root.small && (root.alone || (root.switchable && !root.short && root.switch-note != "")): Text { text: root.switch-note; color: root.alone ? Theme.warning : Theme.dim; font-size: Theme.small; wrap: word-wrap; min-width: 0px; }
     }
 }
 

@@ -153,6 +153,13 @@ impl NvencEncoder {
         self.slots[self.next_slot()].texture.clone()
     }
 
+    /// Fills the next input surface with the picture submitted last.
+    pub fn repeat_input(&self) {
+        let last = self.next_sequence.wrapping_sub(1) % RING as u64;
+        let last = &self.slots[last as usize].texture;
+        unsafe { self.d3d.context.CopyResource(&self.input_texture(), last) };
+    }
+
     pub fn d3d(&self) -> &D3d11 {
         &self.d3d
     }

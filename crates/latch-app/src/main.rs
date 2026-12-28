@@ -4,10 +4,12 @@
 // Tests keep the console they are run from: without one, every ffmpeg they start opens a terminal window.
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod clipboard;
 mod details;
 mod editor;
 mod folders;
 mod gallery;
+mod http;
 mod levels;
 mod library;
 #[cfg(test)]
@@ -23,6 +25,7 @@ mod programs;
 mod projects;
 mod selection;
 mod settings;
+mod share;
 mod shrink;
 mod speaker;
 mod tonemap;
@@ -38,8 +41,8 @@ use std::time::Duration;
 
 use editor::Opening;
 use latch_shared::{
-    ControlCommand, ControlRequest, EngineEvent, EngineStatus, NotificationKind, Topic, pipe_name,
-    request, stored_config, subscribe,
+    ControlCommand, ControlRequest, EngineEvent, EngineStatus, NotificationKind, SwitchView, Topic,
+    pipe_name, request, stored_config, subscribe, switch_view,
 };
 use slint::{ComponentHandle, Model, ModelRc, Timer, TimerMode, VecModel, Weak};
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
@@ -95,6 +98,7 @@ fn show_status(ui: &App) {
             ui.set_state_detail("Nothing is captured".into());
             ui.set_capturing(false);
             ui.set_recording(false);
+            show_switch(ui, None);
             return;
         };
         // It came after all.
@@ -107,10 +111,22 @@ fn show_status(ui: &App) {
             gallery::captured(ui, program);
         }
         ui.set_can_save(s.capturing && s.replay_enabled && !s.save_in_progress);
+        show_switch(ui, switch_view(s));
         let (state, detail) = state_labels(s);
         ui.set_state(state.into());
         ui.set_state_detail(detail.into());
     });
+}
+
+fn show_switch(ui: &App, view: Option<SwitchView>) {
+    let Some(view) = view else {
+        ui.set_switch_action("".into());
+        ui.set_switch_note("".into());
+        return;
+    };
+    ui.set_switch_action(view.action.into());
+    ui.set_switch_note(view.note.into());
+    ui.set_switch_second(view.second);
 }
 
 /// What is captured and how, for the main sidebar.
@@ -120,7 +136,7 @@ fn state_labels(status: &EngineStatus) -> (String, String) {
     }
     let clock =
         |seconds: f64| library::duration_label(Duration::from_secs(seconds.max(0.0) as u64));
-    let program = status.executable.as_deref().unwrap_or("Display");
+    let program = status.captured().unwrap_or("Display");
     let program = program.strip_suffix(".exe").unwrap_or(program);
     let detail = match (status.recording, status.replay_enabled) {
         (true, _) => format!("Recording, {}", clock(status.recording_seconds)),
@@ -330,6 +346,7 @@ fn main() -> Result<(), slint::PlatformError> {
     settings::show_appearance(&ui, stored_config().appearance);
     gallery::connect(&ui);
     editor::connect(&ui);
+    share::connect(&ui);
     settings::connect(&ui);
     update_page::connect(&ui);
     ui.on_start_capture({
@@ -359,6 +376,10 @@ fn main() -> Result<(), slint::PlatformError> {
             send(&weak, command);
         }
     });
+    ui.on_switch_source({
+        let weak = ui.as_weak();
+        move |second| send(&weak, ControlCommand::SwitchSource { second })
+    });
     gallery::refresh(&ui.as_weak());
     update_page::check_if_wanted(&ui);
 
@@ -379,4 +400,21 @@ fn main() -> Result<(), slint::PlatformError> {
     editor::finish(&ui);
     settings::finish();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_second_source_is_named_while_it_is_captured() {
+        let mut status = EngineStatus {
+            capturing: true,
+            executable: Some("valheim.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(state_labels(&status).0, "valheim");
+        status.second_source = Some("Display 2".into());
+        assert_eq!(state_labels(&status).0, "Display 2");
+    }
 }

@@ -40,6 +40,16 @@ export component Sidebar inherits Window {
     in-out property <int> picker-index;
     in property <string> target-note;
     in property <bool> target-warn;
+    /// The switch between the game and the second source; no button while `switch-action` is empty.
+    in property <string> switch-action;
+    in property <string> switch-note;
+    /// What the button asks for: the second source, or the game.
+    in property <bool> switch-second;
+    in property <[string]> second-model;
+    in-out property <int> second-index;
+    in property <bool> second-missing;
+    in property <bool> return-with-game;
+    in property <bool> keep-after-game;
     /// What went wrong with the last action.
     in-out property <string> notice;
 
@@ -76,7 +86,18 @@ export component Sidebar inherits Window {
     in-out property <string> replay-seconds-text;
     in-out property <string> replay-memory-text;
     in-out property <string> output-directory;
-    /// Save replay, record, replay, sidebar, screenshot, push to talk.
+    in-out property <string> storage-limit-text;
+    /// Index of the quality preset, -1 for another bitrate.
+    in property <int> preset: -1;
+    /// The size of an hour of recording.
+    in property <string> per-hour;
+    /// H.264, HEVC, AV1.
+    in property <int> format;
+    in property <string> format-warning;
+    /// What the captured game does differently; empty when nothing.
+    in property <string> overrides;
+    in property <bool> microphone-overridden;
+    /// Save replay, record, replay, sidebar, screenshot, push to talk, tray menu, switch source.
     in property <[string]> hotkeys;
     /// 0 always on, 1 push to talk, 2 off; -1 not known yet
     in property <int> microphone-mode: -1;
@@ -94,12 +115,17 @@ export component Sidebar inherits Window {
     callback set-microphone-mode(int);
     callback set-mode(int);
     callback pick(int);
+    callback switch-source(bool);
+    callback pick-second(int);
     callback set-flag(int, bool);
     callback set-side(int);
     callback pick-monitor(int);
     callback pick-position(int);
     callback pick-seconds(int);
     callback save-video(string, string, string);
+    callback pick-preset(int);
+    callback pick-format(int);
+    callback save-limit(string);
     callback pick-device(bool, int);
     callback save-output(string);
     callback open-output(string);
@@ -109,7 +135,7 @@ export component Sidebar inherits Window {
         keys.focus();
         root.hotkey-capture = shortcut;
         root.notice = "";
-        root.config-note = "Press the new keys. Esc cancels.";
+        root.config-note = shortcut >= 7 ? "Press the new keys. Delete removes the shortcut. Esc cancels." : "Press the new keys. Esc cancels.";
     }
     function apply-video() { root.save-video(root.bitrate-text, root.replay-seconds-text, root.replay-memory-text); }
 
@@ -124,6 +150,7 @@ export component Sidebar inherits Window {
         }
     }
     changed capturing => { if (root.page == 0) { keys.focus(); } }
+    changed switch-action => { if (root.page == 0 && root.switch-action == "") { keys.focus(); } }
 
     keys := FocusScope {
         width: parent.width;
@@ -191,6 +218,8 @@ export component Sidebar inherits Window {
                             Button { horizontal-stretch: 1; preferred-width: 1px; text: root.recording ? "Stop recording" : "Record"; icon: Icons.record; icon-colour: Theme.recording; enabled: !root.sending; clicked => { root.toggle-recording(); } }
                             Button { horizontal-stretch: 1; preferred-width: 1px; text: "Stop capture"; enabled: !root.sending; clicked => { root.toggle-capture(); } }
                         }
+                        if root.online && root.switch-note != "": Note { text: root.switch-note; warn: true; }
+                        if root.online && root.switch-action != "": Button { text: root.switch-action; icon: Icons.capture; enabled: !root.sending; clicked => { root.switch-source(root.switch-second); } }
                         if root.online && root.problem != "" && root.problem != root.notice: Note { text: "Last problem: " + root.problem; warn: true; }
                     }
 
@@ -208,9 +237,12 @@ export component Sidebar inherits Window {
                             Chips { label: "Microphone"; options: ["Always on", "Push to talk", "Off"]; selected: root.microphone-mode; enabled: root.ready; picked(mode) => { root.set-microphone-mode(mode); } }
                         }
                     }
+                    if root.page == 0 && root.online && root.microphone-overridden: Note { text: root.overrides; }
                     if root.page == 0 && root.online: Button { text: "Take screenshot"; icon: Icons.screenshot; enabled: !root.sending; clicked => { root.take-screenshot(); } }
 
                     if root.page > 1 && root.page != 8 && root.online && !root.known: Note { text: root.notice == "" ? "Reading the settings..." : "The settings could not be read. Go back and open this page again."; }
+
+                    if (root.page == 5 || root.page == 6) && root.known && root.overrides != "": Note { text: root.overrides; }
 
                     if root.page == 1: Group {
                         name: "Recording";
@@ -237,11 +269,13 @@ export component Sidebar inherits Window {
                             { number: 5, name: "Screenshot", about: "" },
                             { number: 4, name: "Open or close this sidebar", about: "" },
                             { number: 6, name: "Push to talk (hold)", about: "Used when the microphone is set to Push to talk." },
+                            { number: 7, name: "Open the tray menu", about: "The same as a click on the icon near the clock." },
+                            { number: 8, name: "Switch source", about: "Between the game and the second source." },
                         ]: KeyRow {
                             first: index == 0;
                             name: shortcut.name;
                             explanation: shortcut.about;
-                            keys: root.hotkeys[shortcut.number - 1];
+                            keys: root.hotkeys[shortcut.number - 1] == "" ? "None" : root.hotkeys[shortcut.number - 1];
                             waiting: root.hotkey-capture == shortcut.number;
                             enabled: root.ready;
                             clicked => { root.capture-key(shortcut.number); }
@@ -347,8 +381,19 @@ export component Sidebar inherits Window {
                     }
 
                     if root.page == 6 && root.known: Card {
-                        Row {
+                        StackedRow {
                             first: true;
+                            name: "Quality";
+                            explanation: root.per-hour + " More Mbps keeps more detail in motion; High is suggested for 4K games.";
+                            Chips { label: "Quality preset"; options: ["Performance", "Balanced", "High"]; selected: root.preset; enabled: root.ready; picked(preset) => { root.pick-preset(preset); } }
+                        }
+                        StackedRow {
+                            name: "Format";
+                            explanation: root.format == 1 ? "A sharper picture at the same size. Some players and websites cannot open it." : root.format == 2 ? "The sharpest picture at the same size. Needs an RTX 40 or newer to record, and a recent player." : "Opens everywhere.";
+                            warning: root.format-warning;
+                            Chips { label: "Format"; options: ["H.264", "HEVC", "AV1"]; selected: root.format; enabled: root.ready; picked(format) => { root.pick-format(format); } }
+                        }
+                        Row {
                             name: "Bitrate";
                             explanation: "Mbps, 1 to 200";
                             TextField { width: 90px; text <=> root.bitrate-text; enabled: root.ready; input-type: number; accessible-label: "Bitrate in Mbps"; accepted => { root.apply-video(); } }
@@ -384,7 +429,24 @@ export component Sidebar inherits Window {
                             Button { text: "Apply folder"; primary: true; enabled: root.ready; clicked => { root.save-output(root.output-directory); } }
                             Button { text: "Open folder"; icon: Icons.folder; enabled: root.ready; clicked => { root.open-output(root.output-directory); } }
                         }
-                        Foot { text: "The storage limit is set in the Latch app."; }
+                    }
+                    if root.page == 7 && root.known: Card {
+                        Heading { text: "Storage limit"; }
+                        StackedRow {
+                            first: true;
+                            name: "Keep at most";
+                            explanation: "GB, 0 for no limit. Over the limit, the oldest recordings are deleted for good, not moved to the Recycle Bin.";
+                            HorizontalLayout {
+                                spacing: 8px;
+                                alignment: start;
+                                TextField { width: 90px; text <=> root.storage-limit-text; enabled: root.ready; input-type: number; accessible-label: "Storage limit in GB"; accepted => { root.save-limit(root.storage-limit-text); } }
+                                Button { text: "Apply limit"; accessible-label: "Apply storage limit"; primary: true; enabled: root.ready; clicked => { root.save-limit(root.storage-limit-text); } }
+                            }
+                        }
+                        StackedRow {
+                            name: "Never deleted";
+                            explanation: "Favourites, recordings with a project, clips, MP4 files, screenshots and recordings you renamed.";
+                        }
                     }
 
                     if root.page == 8 && root.online: Card {
@@ -412,6 +474,18 @@ export component Sidebar inherits Window {
                                 changed enabled => { if (self.enabled) { root.picker-focused = self.focused; } }
                             }
                         }
+                    }
+                    if root.page == 8 && root.known: Card {
+                        Heading { text: "Switch source"; }
+                        StackedRow {
+                            first: true;
+                            name: "Second source";
+                            explanation: "Shown instead of the game after a switch. A display shows everything on it, also messages.";
+                            warning: root.second-missing ? "Not available right now." : "";
+                            Dropdown { model: root.second-model; current-index <=> root.second-index; enabled: root.ready; accessible-label: "Second source"; selected(value) => { root.pick-second(self.current-index); } }
+                        }
+                        SwitchRow { name: "Return when the game is in front"; checked: root.return-with-game; enabled: root.ready; toggled(value) => { root.set-flag(10, value); } }
+                        SwitchRow { name: "Keep capturing after the game closes"; explanation: "Stop it yourself then; no other game is captured by itself meanwhile."; checked: root.keep-after-game; enabled: root.ready; toggled(value) => { root.set-flag(11, value); } }
                     }
                 }
             }

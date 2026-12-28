@@ -9,6 +9,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::s;
 
+use crate::convert::fit;
 use crate::gpu::D3d11;
 use crate::hdr::{bytes, compile};
 
@@ -58,7 +59,7 @@ pub struct P010Converter {
 }
 
 impl P010Converter {
-    /// `size` is that of the output; the input may have any.
+    /// `size` is that of the output; the input may have any and is fitted into it.
     pub fn new(d3d: &D3d11, size: (u32, u32)) -> Result<Self, String> {
         let shader = |entry| -> Result<ID3D11PixelShader, String> {
             let code = compile(SHADER, entry, s!("ps_5_0"))?;
@@ -109,8 +110,16 @@ impl P010Converter {
     ) -> Result<(), String> {
         let view = self.input_view(&d3d.device, input)?;
         let targets = self.output_views(&d3d.device, output)?;
+        let mut description = D3D11_TEXTURE2D_DESC::default();
+        unsafe { input.GetDesc(&mut description) };
+        let (x, y, width, height) = fit((description.Width, description.Height), self.size);
         let context = &d3d.context;
         unsafe {
+            if (width, height) != self.size {
+                for (target, code) in targets.iter().zip([64.0, 512.0]) {
+                    context.ClearRenderTargetView(target, &[code * 64.0 / 65535.0; 4]);
+                }
+            }
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&self.vertex, None);
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
@@ -118,8 +127,10 @@ impl P010Converter {
             for ((shader, target), part) in self.planes.iter().zip(targets).zip([1, 2]) {
                 context.PSSetShader(shader, None);
                 context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                    Width: (self.size.0 / part) as f32,
-                    Height: (self.size.1 / part) as f32,
+                    TopLeftX: (x / part) as f32,
+                    TopLeftY: (y / part) as f32,
+                    Width: (width / part) as f32,
+                    Height: (height / part) as f32,
                     MaxDepth: 1.0,
                     ..Default::default()
                 }]));
@@ -131,6 +142,11 @@ impl P010Converter {
             context.OMSetRenderTargets(None, None);
         }
         Ok(())
+    }
+
+    /// Lets go of the textures of a source that is no longer used.
+    pub fn forget_inputs(&mut self) {
+        self.inputs.clear();
     }
 
     fn input_view(
@@ -298,6 +314,26 @@ mod tests {
                 );
             }
             println!("{size:?}: largest errors in Y, Cb, Cr {worst:?} of 1023");
+        }
+    }
+
+    #[test]
+    fn another_shape_gets_black_bars() {
+        let d3d = D3d11::new_nvidia().unwrap();
+        let input = upload(&d3d, (128, 128), |_, _| [600, 600, 600]);
+        let size = (256, 128);
+        let words = convert(&d3d, &input, size);
+        for y in [0, 64, 127] {
+            for x in [0, 30, 61, 194, 255] {
+                assert_eq!(codes(&words, size, x, y), [64.0, 512.0, 512.0], "{x},{y}");
+            }
+            for x in [66, 128, 189] {
+                let found = codes(&words, size, x, y);
+                assert!(
+                    (found[0] - expected([600.0; 3])[0]).abs() <= 1.0,
+                    "{found:?}"
+                );
+            }
         }
     }
 

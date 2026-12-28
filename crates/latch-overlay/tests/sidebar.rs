@@ -98,6 +98,9 @@ fn fill(ui: &Sidebar) {
     ui.set_bitrate_text("30".into());
     ui.set_replay_seconds_text("120".into());
     ui.set_replay_memory_text("1024".into());
+    ui.set_storage_limit_text("0".into());
+    ui.set_preset(1);
+    ui.set_per_hour("30 Mbps, about 13.5 GB per hour of recording.".into());
     ui.set_hotkeys(model(&[
         "Ctrl+Alt+S",
         "Ctrl+Alt+C",
@@ -105,7 +108,10 @@ fn fill(ui: &Sidebar) {
         "Ctrl+Alt+Z",
         "Ctrl+Alt+X",
         "V",
+        "",
+        "",
     ]));
+    ui.set_second_model(model(&["Display the game is on"]));
 }
 
 const PAGES: [(i32, &str, &str); 9] = [
@@ -160,6 +166,10 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     ui.on_toggle_capture(note("capture"));
     ui.on_toggle_replay(note("replay"));
     ui.on_take_screenshot(note("screenshot"));
+    let numbered = done.clone();
+    ui.on_switch_source(move |second| numbered.borrow_mut().push(format!("switch {second}")));
+    let numbered = done.clone();
+    ui.on_pick_second(move |index| numbered.borrow_mut().push(format!("second {index}")));
     ui.on_back(note("back"));
     let numbered = done.clone();
     ui.on_navigate(move |page| numbered.borrow_mut().push(format!("page {page}")));
@@ -177,6 +187,16 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     ui.on_set_microphone_mode(move |mode| numbered.borrow_mut().push(format!("mic {mode}")));
     let numbered = done.clone();
     ui.on_set_mode(move |mode| numbered.borrow_mut().push(format!("mode {mode}")));
+    let numbered = done.clone();
+    ui.on_pick_preset(move |index| numbered.borrow_mut().push(format!("preset {index}")));
+    let numbered = done.clone();
+    ui.on_pick_format(move |index| numbered.borrow_mut().push(format!("format {index}")));
+    let numbered = done.clone();
+    ui.on_save_limit(move |limit| numbered.borrow_mut().push(format!("limit {limit}")));
+    let numbered = done.clone();
+    ui.on_save_output(move |_| numbered.borrow_mut().push("folder".into()));
+    let numbered = done.clone();
+    ui.on_open_output(move |_| numbered.borrow_mut().push("open".into()));
     let numbered = done.clone();
     ui.on_capture_hotkey(move |number, text, _, _, _, _| {
         numbered.borrow_mut().push(format!("key {number} {text}"))
@@ -340,6 +360,97 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     assert_eq!(take(), ["dismiss"]);
     ui.set_config_note("".into());
 
+    // The tray menu shortcut is the last one; Delete reaches it like any key.
+    fill(&ui);
+    show_page(1);
+    show_page(2);
+    tab(9);
+    key(" ".into());
+    assert_eq!(ui.get_hotkey_capture(), 7);
+    assert!(ui.get_config_note().contains("Delete"));
+    save(&window, "press-keys-tray-menu");
+    special(Key::Delete);
+    assert_eq!(take(), ["key 7 \u{7f}"]);
+    special(Key::Escape);
+    ui.set_config_note("".into());
+
+    // The switch button, after the two buttons of the capture; when it goes away the keyboard stays.
+    fill(&ui);
+    show_page(1);
+    show_page(0);
+    ui.set_switch_action("Back to game".into());
+    ui.set_switch_note("Capturing Display 2, not the game".into());
+    draw(&window);
+    save(&window, "switched");
+    tab(5);
+    key(" ".into());
+    assert_eq!(take(), ["switch false"]);
+    ui.set_switch_action("".into());
+    draw(&window);
+    special(Key::Escape);
+    assert_eq!(take(), ["dismiss"]);
+
+    // The second source and its switches: Back, Close, four chips, the picker, then these.
+    fill(&ui);
+    show_page(1);
+    show_page(8);
+    tab(8);
+    key(" ".into());
+    special(Key::Return);
+    assert_eq!(take(), ["second 0"]);
+    for _ in 0..2 {
+        tab(1);
+        key(" ".into());
+    }
+    assert_eq!(take(), ["flag 10 true", "flag 11 true"]);
+    save(&window, "capture-switch-source");
+    ui.set_second_missing(true);
+    save(&window, "capture-second-missing");
+    ui.set_second_missing(false);
+
+    // Switch source is the last shortcut and can be removed like the one above it.
+    fill(&ui);
+    show_page(1);
+    show_page(2);
+    tab(10);
+    key(" ".into());
+    assert_eq!(ui.get_hotkey_capture(), 8);
+    assert!(ui.get_config_note().contains("Delete"));
+    special(Key::Escape);
+    ui.set_config_note("".into());
+
+    // Quality: Back, Close, the presets, the formats.
+    fill(&ui);
+    show_page(1);
+    show_page(6);
+    tab(2);
+    for _ in 0..6 {
+        tab(1);
+        key(" ".into());
+    }
+    let chips = [
+        "preset 0", "preset 1", "preset 2", "format 0", "format 1", "format 2",
+    ];
+    assert_eq!(take(), chips);
+
+    // The storage limit is only stored by Enter or its button: Back, Close, the folder and its
+    // two buttons, then the limit.
+    fill(&ui);
+    show_page(1);
+    show_page(7);
+    tab(6);
+    key("9".into());
+    assert!(take().is_empty(), "not while typing");
+    key("\n".into());
+    let entered = take();
+    assert!(
+        entered.len() == 1 && entered[0].starts_with("limit ") && entered[0].contains('9'),
+        "{entered:?}"
+    );
+    tab(1);
+    key(" ".into());
+    assert_eq!(take(), entered);
+
     // Every notification setting from top to bottom: Back, Close, then the controls.
     fill(&ui);
     show_page(9);
@@ -405,6 +516,14 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     }
     ui.set_right_side(false);
 
+    // With what a game does differently, and a format the running capture does not record.
+    ui.set_overrides(
+        "valheim has its own settings: 50 Mbps, microphone off. Change them in the Latch app under Games."
+            .into(),
+    );
+    ui.set_microphone_overridden(true);
+    ui.set_format(1);
+    ui.set_format_warning("This capture records H.264. HEVC applies to the next one.".into());
     for oled in [false, true] {
         ui.global::<Theme>().set_oled(oled);
         let theme = if oled { "oled" } else { "blue-grey" };

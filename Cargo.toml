@@ -4,7 +4,7 @@ resolver = "2"
 
 [workspace.package]
 # Of every program, the installer and the release. A release is tagged v<version>.
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-only"
