@@ -20,7 +20,7 @@ $env:APPDATA = "$work\appdata"
 @{ output_directory = $out; auto_capture = $false; notifications = $false; overlay_notifications = $false
    audio = @{ system = $true; microphone = $false }
    hotkeys = @{ save_replay = 'Ctrl+Alt+Shift+F13'; toggle_recording = 'Ctrl+Alt+Shift+F14'
-                toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_sidebar = 'Ctrl+Alt+Shift+F16' } } |
+                toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_monitor = 'Ctrl+Alt+Shift+F19'; toggle_sidebar = 'Ctrl+Alt+Shift+F16' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 $doomed = "$out\alpha\alpha_2026-01-02_03-04-05_Replay.mkv"
 $kept = "$out\alpha\alpha_2026-01-03_03-04-05.mkv"
@@ -183,7 +183,7 @@ try {
     check 'a second start restores the minimised window' ($minimised -and (wait-for { -not [AP.W]::IsIconic($app.MainWindowHandle) }))
 
     # Folders, views and order.
-    function files { ,@(elements | Where-Object { try { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $_.Current.Name -match '_2026-' } catch { $false } } | ForEach-Object { $_.Current.Name }) }
+    function files { ,@(elements | Where-Object { try { $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $_.Current.Name -match '_20\d\d-' } catch { $false } } | ForEach-Object { $_.Current.Name }) }
     function remembered { Get-Content "$work\appdata\Latch\app.json" -Raw | ConvertFrom-Json }
     $doomedName = [IO.Path]::GetFileNameWithoutExtension($doomed); $keptName = [IO.Path]::GetFileNameWithoutExtension($kept)
     press 'All videos'
@@ -254,7 +254,7 @@ try {
     check 'Esc ends selecting' ((wait-for { -not (has 'selected') }) -and (Test-Path $doomed) -and (Test-Path $kept))
 
     # Arrow keys.
-    function focused { @(elements | Where-Object { $_.Current.HasKeyboardFocus -and $_.Current.Name -match '_2026-' } | ForEach-Object { $_.Current.Name })[0] }
+    function focused { @(elements | Where-Object { $_.Current.HasKeyboardFocus -and $_.Current.Name -match '_20\d\d-' } | ForEach-Object { $_.Current.Name })[0] }
     press 'Large previews'
     key 0x27
     check 'an arrow key goes to the first file' (wait-for { (focused) -eq $keptName }) (focused)
@@ -273,7 +273,7 @@ try {
     fill 'New name' 'Lost in the swamp'; press 'Rename file'
     $renamed = "$out\alpha\Lost in the swamp.mkv"
     check 'a file is renamed' (wait-for { (Test-Path $renamed) -and -not (Test-Path $doomed) -and (named 'New name').Count -eq 0 })
-    check 'it is still a replay of that day' (wait-for { has 'alpha * 2 Jan, 03:04 * Replay * 2 KB' })
+    check 'it is still a replay of that day' (wait-for { has 'alpha * 2 Jan* 03:04 * Replay * 2 KB' })
     context 'Lost in the swamp'; press 'Info'
     check 'the info names the file and its old name' (wait-for { (has 'Name: Lost in the swamp.mkv') -and (has "Original name: $doomedName") -and (has 'Type: Replay') })
     shot 'info'
@@ -709,7 +709,7 @@ try {
     check 'an MKV offers no size or picture choices' (wait-for { (named 'Largest size: No limit').Count -eq 0 -and (named 'Picture: Automatic').Count -eq 0 })
     $made = @(export-now)
     $trimmed = "$out\beta\beta_2026-01-04_03-04-05_Replay_Clip.mkv"
-    check 'the clip is saved with an exact start' ((wait-for { exact 'beta_2026-01-04_03-04-05_Replay_Clip.mkv' }) -and "$made" -eq $trimmed -and -not (has 'before the mark')) "$made"
+    check 'the clip is saved with an exact start' ((wait-for { exact 'Exported: beta_2026-01-04_03-04-05_Replay_Clip.mkv' }) -and "$made" -eq $trimmed -and -not (has 'before the mark')) "$made"
     check 'the file can be shown' ((named 'Show the exported file').Count -eq 1 -and (exact 'Saved'))
     shot 'player-clip'
     $probe = & $ffprobe -v error -count_frames -show_entries stream=codec_type,nb_read_frames -of json $trimmed | ConvertFrom-Json
@@ -734,7 +734,7 @@ try {
     fill 'File name' 'my best.mp4'
     $made = @(export-now)
     $sharedClip = "$out\beta\my best.mp4"
-    check 'the marked part is exported under the chosen name' ((wait-for { exact 'my best.mp4' }) -and "$made" -eq $sharedClip) "$made"
+    check 'the marked part is exported under the chosen name' ((wait-for { exact 'Exported: my best.mp4' }) -and "$made" -eq $sharedClip) "$made"
     $exported = @($made)
     check 'it has the marked pictures and one track' ($exported.Count -eq 1 -and (frames $exported[0]) -eq 392 -and @(streams $exported[0] 'audio').Count -eq 1)
     shot 'export-done'
@@ -745,7 +745,7 @@ try {
     check 'the whole recording gets its own name' (wait-for { (value 'File name') -eq 'beta_2026-01-04_03-04-05_Replay' }) (value 'File name')
     $made = @(export-now)
     $shared = "$out\beta\beta_2026-01-04_03-04-05_Replay.mp4"
-    check 'the whole recording is exported' ((wait-for { exact 'beta_2026-01-04_03-04-05_Replay.mp4' }) -and "$made" -eq $shared) "$made"
+    check 'the whole recording is exported' ((wait-for { exact 'Exported: beta_2026-01-04_03-04-05_Replay.mp4' }) -and "$made" -eq $shared) "$made"
     check 'it has all pictures and both tracks' ((frames $shared) -eq 1200 -and @(streams $shared 'audio').Count -eq 2)
     check 'exporting leaves the original unchanged' ((Get-FileHash $clip).Hash -eq $original -and @(Get-ChildItem "$out\beta" -Filter '*.part').Count -eq 0)
     # A size limit: the 20 s need far more than 2 MB as they are.
@@ -760,7 +760,7 @@ try {
     shot 'export-size'
     $made = @(export-now 60)
     $small = "$out\beta\beta_2026-01-04_03-04-05_Replay_02.mp4"
-    check 'an export within a size is saved' ((wait-for { exact 'beta_2026-01-04_03-04-05_Replay_02.mp4' }) -and "$made" -eq $small) "$made"
+    check 'an export within a size is saved' ((wait-for { exact 'Exported: beta_2026-01-04_03-04-05_Replay_02.mp4' }) -and "$made" -eq $small) "$made"
     $size = (Get-Item $small).Length
     check 'it keeps the size and uses it' ($size -le 2000000 -and $size -gt 1600000) $size
     check 'it has all pictures and both tracks too' ((frames $small) -eq 1200 -and @(streams $small 'audio').Count -eq 2)
@@ -882,7 +882,7 @@ try {
     check 'the expected result of joined parts is shown' ((expected 'picture copied') -and (has '0:03 in total'))
     $made = @(export-now)
     $counts = "$($made | ForEach-Object { frames $_ })"
-    check 'the parts are saved joined' ($made.Count -eq 1 -and $counts -eq '198' -and (wait-for { exact (Split-Path $made[0] -Leaf) })) "$made $counts"
+    check 'the parts are saved joined' ($made.Count -eq 1 -and $counts -eq '198' -and (wait-for { exact "Exported: $(Split-Path $made[0] -Leaf)" })) "$made $counts"
     if ($made.Count) { Remove-Item $made }
     press 'Save: Clips'
     $made = @(export-now)
@@ -907,7 +907,8 @@ try {
     $names = "$($made | ForEach-Object { Split-Path $_ -Leaf })"
     $counts = "$($made | ForEach-Object { frames $_ })"
     check 'clips get their own names and types' ($names -eq 'one.mkv two.mp4' -and $counts -eq '121 77') "$names $counts"
-    check 'the saved files are listed' (wait-for { (exact 'one.mkv') -and (exact 'two.mp4') })
+    # The card tells only the first name to UI Automation.
+    check 'the saved files are listed' (wait-for { exact 'Exported: one.mkv' })
     shot 'clips-saved'
     if ($made.Count) { Remove-Item $made }
     press (row 1); press 'Use for all parts'

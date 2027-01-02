@@ -12,7 +12,7 @@ $env:APPDATA = "$work\appdata"
 . "$root\tools\env.ps1"
 Assert-NoLatchEngine
 @{ output_directory = "$work\out"; auto_capture = $false; audio = @{ system = $false; microphone = $false }
-   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15' } } |
+   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing

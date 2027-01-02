@@ -14,7 +14,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use latch_shared::FramePacer;
@@ -29,14 +29,15 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11DeviceContext, ID3D11Query, ID3D11Texture2D,
 };
+use windows::Win32::Graphics::Direct3D12::ID3D12Device;
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
     DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM,
     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_DESC, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
-    IDXGISwapChain, IDXGISwapChain1,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain, IDXGISwapChain1,
 };
 use windows::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleHandleW, GetProcAddress, LoadLibraryW,
@@ -296,7 +297,10 @@ pub unsafe extern "system" fn DllMain(module: HINSTANCE, reason: u32, _: *mut c_
 
 unsafe extern "system" fn init_thread(_: *mut c_void) -> u32 {
     match install() {
-        Ok(()) => 0,
+        Ok(()) => {
+            crate::monitor::serve();
+            0
+        }
         Err(error) => {
             if let Some(session) = SESSION.get() {
                 (*session.control())
@@ -318,6 +322,7 @@ unsafe fn install() -> Result<(), String> {
     (*session.control()).cycles_per_us_milli =
         ((thread_cycles() - cycles_start) as f64 / elapsed_us * 1000.0) as u32;
     let _ = SESSION.set(session);
+    crate::create_frame_ring();
     // Wait (off the game's threads) until the game has loaded D3D11, D3D12 (a D3D12-only game
     // never loads d3d11.dll) or OpenGL; bounded at 60 s.
     let loaded = |name| GetModuleHandleW(name).is_ok();
@@ -452,6 +457,38 @@ unsafe extern "system" fn present_detour(this: *mut c_void, sync: u32, flags: u3
     timed(this, || original(this, sync, flags))
 }
 
+/// Swapchains whose last present was refused with `DXGI_ERROR_WAS_STILL_DRAWING`: the game will
+/// present the same frame again. One that is freed instead costs the next one at its address the
+/// picture and the capture of a single frame.
+struct Refused([AtomicUsize; 4]);
+
+static REFUSED: Refused = Refused([const { AtomicUsize::new(0) }; 4]);
+/// What was done to the refused frame, in the free bits of the swapchain's address.
+const OF_MAIN: usize = 1;
+const HAS_PICTURE: usize = 2;
+
+impl Refused {
+    /// The bits of this swapchain, which is forgotten.
+    fn take(&self, swapchain: usize) -> Option<usize> {
+        self.0.iter().find_map(|entry| {
+            let value = entry.load(Ordering::Relaxed);
+            let bits = value ^ swapchain;
+            (value != 0 && bits <= (OF_MAIN | HAS_PICTURE)).then(|| {
+                entry.store(0, Ordering::Relaxed);
+                bits
+            })
+        })
+    }
+
+    fn put(&self, swapchain: usize, bits: usize) {
+        let (free, value) = (Ordering::Relaxed, swapchain | bits);
+        let mut entries = self.0.iter();
+        if !entries.any(|entry| entry.compare_exchange(0, value, free, free).is_ok()) {
+            self.0[0].store(value, free);
+        }
+    }
+}
+
 /// Runs the capture work then the original call, recording timings if the engine asked for them.
 unsafe fn timed(this: *mut c_void, original: impl FnOnce() -> HRESULT) -> HRESULT {
     let mut sample = PerfSample {
@@ -459,11 +496,30 @@ unsafe fn timed(this: *mut c_void, original: impl FnOnce() -> HRESULT) -> HRESUL
         ..Default::default()
     };
     let cycles_entry = thread_cycles();
-    on_present(this, &mut sample);
+    // A frame that is presented again is counted already. If it has the monitor's picture, that must
+    // not be drawn twice or get into a recording.
+    // shortcut: a game that renders a new frame instead shows it without the picture; compare the
+    // buffer's content if one does.
+    let again = REFUSED.take(this as usize);
+    let main = match again {
+        Some(bits) => bits & OF_MAIN != 0,
+        None => crate::frame_presented(this as u64, sample.entry, || describe(this)),
+    };
+    let mut drawn = again.is_some_and(|bits| bits & HAS_PICTURE != 0);
+    if !drawn {
+        on_present(this, &mut sample);
+        drawn = crate::monitor::on_present(this, main);
+    }
     sample.hook_cycles = (thread_cycles() - cycles_entry) as u32;
     let before = qpc_100ns();
     let result = original();
     let after = qpc_100ns();
+    if result == DXGI_ERROR_WAS_STILL_DRAWING {
+        let main = if main { OF_MAIN } else { 0 };
+        let picture = if drawn { HAS_PICTURE } else { 0 };
+        REFUSED.put(this as usize, main | picture);
+    }
+    d3d12_hook::after_call(result);
     after_present(this, &mut sample);
     if let Some(session) = SESSION.get() {
         let control = session.control();
@@ -481,6 +537,29 @@ unsafe fn timed(this: *mut c_void, original: impl FnOnce() -> HRESULT) -> HRESUL
         }
     }
     result
+}
+
+unsafe fn describe(this: *mut c_void) -> crate::Described {
+    let Some(swapchain) = IDXGISwapChain::from_raw_borrowed(&this) else {
+        return crate::Presenter::default().into();
+    };
+    let description = swapchain.GetDesc().unwrap_or_default();
+    let size = description.BufferDesc;
+    let api = if swapchain.GetDevice::<ID3D11Device>().is_ok() {
+        crate::API_D3D11
+    } else if swapchain.GetDevice::<ID3D12Device>().is_ok() {
+        crate::API_D3D12
+    } else {
+        0
+    };
+    crate::Described {
+        presenter: crate::Presenter {
+            api,
+            width: size.Width,
+            height: size.Height,
+        },
+        window: description.OutputWindow.0 as u64,
+    }
 }
 
 unsafe extern "system" fn present1_detour(
@@ -982,4 +1061,24 @@ pub fn qpc_100ns() -> i64 {
         let _ = windows::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency);
     }
     ((counter as i128 * 10_000_000i128) / frequency.max(1) as i128) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refused_frames_are_known_by_their_swapchain() {
+        let refused = Refused([const { AtomicUsize::new(0) }; 4]);
+        assert_eq!(refused.take(0x1000), None);
+        refused.put(0x1000, OF_MAIN | HAS_PICTURE);
+        refused.put(0x2000, 0);
+        assert_eq!(refused.take(0x3000), None);
+        assert_eq!(refused.take(0x1000), Some(OF_MAIN | HAS_PICTURE));
+        assert_eq!(refused.take(0x1000), None);
+        assert_eq!(refused.take(0x2000), Some(0));
+        // More than there is room for: the newest is known.
+        (1..=5).for_each(|n| refused.put(n * 0x1000, OF_MAIN));
+        assert_eq!(refused.take(0x5000), Some(OF_MAIN));
+    }
 }

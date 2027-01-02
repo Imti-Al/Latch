@@ -1,7 +1,8 @@
 # OpenGL game capture (latch-hook gl_hook.rs, WGL_NV_DX_interop2) with gl_target. Isolated: private
 # control pipe (LATCH_PIPE) and settings, arms by process id, so a user's engine and windows are
 # never touched. -Bin: folder with latch-engine.exe and latch_hook.dll; -Apps: folder with gl_target.exe.
-param([string]$Bin = 'target\release', [string]$Apps = '')
+# -OnlyMonitor: only the performance monitor in the game.
+param([string]$Bin = 'target\release', [string]$Apps = '', [switch]$OnlyMonitor)
 $ErrorActionPreference = 'Continue'
 $root = Split-Path -Parent $PSScriptRoot; Set-Location $root
 . "$root\tools\env.ps1"
@@ -12,7 +13,7 @@ $work = "$root\artifacts\glcheck"; Remove-Item $work -Recurse -Force -ErrorActio
 New-Item -ItemType Directory -Force "$work\appdata\Latch", "$work\out", "$work\plain", "$work\protected\EasyAntiCheat", "$work\browser" | Out-Null
 $env:APPDATA = "$work\appdata"
 @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; overlay_notifications = $false; audio = @{ system = $false; microphone = $false }
-   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15' } } |
+   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 $app = "$root\$Apps\gl_target.exe"
 Copy-Item $app "$work\plain\glgame.exe"; Copy-Item $app "$work\protected\acgame.exe"; Copy-Item $app "$work\browser\chrome.exe"
@@ -32,19 +33,23 @@ function state-errors($g) {
 }
 $eng = Start-Process $engine -ArgumentList '--serve' -PassThru -WindowStyle Hidden -RedirectStandardError "$work\engine.log"; Start-Sleep 2
 
+function save-replay {
+    & $engine --save | Out-Null
+    for ($i = 0; $i -lt 50 -and (& $engine --status | ConvertFrom-Json).status.save_in_progress; $i++) { Start-Sleep -Milliseconds 200 }
+    Get-ChildItem "$work\out" -Recurse -Filter *.mkv | Sort-Object LastWriteTime | Select-Object -Last 1
+}
 # Frames, a verifying replay and the right way up. $wait lets a resize / context change happen first.
 function frames-and-replay($label, $wait = 3) {
     Start-Sleep $wait
     $s = (& $engine --status | ConvertFrom-Json).status
-    & $engine --save | Out-Null
-    for ($i = 0; $i -lt 50 -and (& $engine --status | ConvertFrom-Json).status.save_in_progress; $i++) { Start-Sleep -Milliseconds 200 }
-    $file = Get-ChildItem "$work\out" -Recurse -Filter *.mkv | Sort-Object LastWriteTime | Select-Object -Last 1
+    $file = save-replay
     $ok = $file -and (python -I "$root\tools\verify-mkv.py" $file.FullName | Out-String) -match '"ok": true'
     check "${label}: frames delivered and the replay verifies" ($s.encoded_frames -gt 60 -and $ok) "frames=$($s.encoded_frames) file=$($file.Name)"
     $o = python -I "$root\tools\gl-frame-check.py" $file.FullName | Out-String
     check "${label}: image is the right way up (top red, bottom blue, yellow bottom-left)" ($o -match '"ok": true') $o
 }
 
+if (-not $OnlyMonitor) {
 # 1. wglSwapBuffers
 $g = game 'wgl' @()
 Start-Sleep 1
@@ -111,6 +116,43 @@ $r = arm $browser.Id
 check 'excluded application (chrome) with OpenGL: WGC' ($r.ok -and $r.status.capture_backend -eq 'wgc') "$($r.error) $($r.status.capture_backend)"
 check 'excluded OpenGL application was not injected' (-not (injected $browser))
 & $engine --disarm | Out-Null
+}
+
+# 7. the performance monitor in the game: place and colours, state of the context, FPS
+function monitor($label, [string[]]$flags, [string[]]$options = @(), $capture = 'd3d11-hook', $wait = 0) {
+    $name = $label -replace '\W', '-'
+    $shot = "$work\$name.ppm"
+    $g = game $name ($flags + @('--shot', $shot)); Start-Sleep 1
+    $r = arm $g.Id
+    check "monitor, ${label}: capture is $capture" ($r.status.capture_backend -eq $capture) "$($r.error) $($r.status.capture_backend)"
+    Start-Sleep $wait
+    $o = python -I "$root\tools\gl-monitor.py" $g.Id $shot @options 2>&1 | Out-String
+    check "monitor, ${label}: pictures and frame rate" ($o -match '"ok": true') $o
+    if ($options -contains '--timing') { "  $o" }
+    if ($capture -ne 'wgc') {
+        $o = python -I "$root\tools\gl-frame-check.py" (save-replay).FullName --clean 2>&1 | Out-String
+        check "monitor, ${label}: no trace of the picture in the replay" ($o -match '"ok": true') $o
+    }
+    check "monitor, ${label}: state and errors as before" ((state-errors $g) -eq 0) (Get-Content $g.Report)
+    & $engine --disarm | Out-Null
+    check "monitor, ${label}: the app still runs" (-not $g.Process.HasExited)
+    Stop-Process $g.Process -ErrorAction SilentlyContinue; Start-Sleep 1
+}
+monitor 'plain context' @()
+monitor 'core profile' @('--gl', 'core')
+monitor 'compatibility profile, resized' @('--gl', 'compat', '--resize') -wait 3
+monitor 'OpenGL 2.1' @('--gl', '2.1')
+monitor 'sRGB' @('--gl', 'core', '--srgb')
+monitor 'MSAA, sRGB' @('--gl', 'compat', '--samples', '4', '--srgb') -capture 'wgc'
+monitor 'context recreated' @('--gl', 'core', '--second-context') -wait 3
+monitor 'two windows, threads' @('--gl', 'core', '--awkward') -options '--second'
+monitor 'transform feedback' @('--gl', 'core', '--feedback') -options '--refused'
+monitor 'subroutines' @('--gl', 'core', '--subroutines') -options '--refused'
+monitor 'no error checks' @('--gl', 'core', '--no-error', '--plain') -options '--refused'
+monitor 'no error checks, compatibility' @('--gl', 'compat', '--no-error', '--plain') -options '--refused'
+monitor 'names of its own' @('--gl', 'compat', '--own-names', '--plain')
+monitor 'swap copies, redrawn now and then' @('--gl', 'compat', '--still')
+monitor 'timing' @('--plain') -options '--timing'
 
 & $engine --shutdown | Out-Null
 Stop-Process $protected, $browser -ErrorAction SilentlyContinue

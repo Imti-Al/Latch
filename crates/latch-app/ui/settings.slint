@@ -1,14 +1,16 @@
 // The settings: a page per area, their list in the second column, and a search over all of them. Every change
 // is stored at once; `settings.rs` does that and fills `Settings`.
 import { ScrollView } from "std-widgets.slint";
-import { Button, Card, Chip, Chips, Dropdown, Heading, ListRow, Note, Press, Separator, SettingRow, Switch, TextField } from "../../latch-shared/ui/controls.slint";
+import { Button, Card, Chip, Chips, Dropdown, Heading, ListRow, Note, PositionGrid, Positions, Press, Separator, SettingRow, Slider, Switch, TextField } from "../../latch-shared/ui/controls.slint";
 import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
 import { Theme } from "../../latch-shared/ui/theme.slint";
 import { IntegrationsPage } from "integrations.slint";
 
 /// A number with a few fixed choices: the one that is set (-1 for another number) and the number itself.
 export struct NumberSetting { options: [string], selected: int, value: string }
-export struct GameRow { name: string, exe: string, detail: string }
+export struct GameRow { name: string, exe: string, detail: string, warning: string }
+/// The game hook in a game with anti-cheat. `possible`: it can be switched; `used`: it is loaded into the game.
+export struct HookSetting { on: bool, possible: bool, used: bool, explanation: string, warning: string }
 /// The choices of a game's own settings; 0 follows the general setting.
 export struct GameSettings { auto-capture: int, capture: int, system-audio: int, microphone: int, audio-tracks: int }
 /// The general settings these follow, for "Default (...)".
@@ -59,6 +61,9 @@ export global Settings {
     in property <string> question;
     in property <string> question-detail;
     in property <string> question-yes;
+    /// Instead of the texts above it is about the hook in games with anti-cheat: in general, or in `hook-game`.
+    in property <bool> asks-for-hook;
+    in property <string> hook-game;
     callback answer(bool);
     /// Number rows drop "Other..." and what was typed whenever this changes.
     in-out property <int> resets;
@@ -84,6 +89,16 @@ export global Settings {
     in property <string> ignored;
     in property <bool> vulkan-layer;
     in property <bool> vulkan-restart;
+
+    /// The rare settings of the Capture page are shown.
+    in-out property <bool> advanced;
+    in property <bool> hook-with-anti-cheat;
+    /// Which games use it.
+    in property <string> hook-games;
+    callback set-hook-with-anti-cheat(bool);
+    /// Of the open game.
+    in property <HookSetting> hook;
+    callback set-game-hook(bool);
 
     in property <[GameRow]> games;
     /// One of them is open.
@@ -125,7 +140,7 @@ export global Settings {
     callback pick-device(bool, int);
     callback set-export-audio(int);
 
-    /// Save replay, record, replay, sidebar, screenshot, push to talk.
+    /// Save replay, record, replay, sidebar, screenshot, push to talk, tray menu, switch source, performance monitor.
     in property <[string]> hotkeys;
     in property <[string]> hotkey-warnings;
     /// The shortcut that waits for its keys, counted from 1.
@@ -151,6 +166,22 @@ export global Settings {
     in property <bool> storage-ring;
     /// The theme and the size (order of the settings' values).
     callback set-appearance(int, int);
+
+    /// The numbers of the performance monitor, in the order of `MonitorSetting`, and their limits.
+    in property <[int]> monitor;
+    in property <[int]> monitor-least;
+    in property <[int]> monitor-most;
+    callback set-monitor(int, int);
+    in property <bool> monitor-graph;
+    in property <bool> monitor-visible;
+    in property <bool> monitor-in-game;
+    in property <bool> indicate-recording;
+    in property <bool> indicate-replay;
+    in property <bool> indicate-microphone;
+    in property <bool> fps-without-hook;
+    /// 0 not allowed, 1 after the next sign-in, 2 allowed
+    in property <int> fps-access;
+    callback set-fps-access(bool);
 
     in property <bool> autostart;
     in property <bool> start-engine-with-app;
@@ -352,6 +383,68 @@ component KeyRow inherits Row {
         spacing: 3px;
         HorizontalLayout { alignment: end; KeyButton { shortcut: root.shortcut; name: root.name; } }
         if root.waiting: Note { text: root.shortcut >= 7 ? "Esc cancels, Delete removes" : "Esc cancels"; horizontal-alignment: right; }
+    }
+}
+
+/// A number of the performance monitor.
+component SliderRow inherits Row {
+    in property <int> setting;
+    in property <string> unit;
+    in property <int> step: 5;
+    property <int> value: Settings.monitor[root.setting];
+    HorizontalLayout {
+        spacing: 12px;
+        Slider {
+            width: 200px;
+            name: root.name;
+            minimum: Settings.monitor-least[root.setting];
+            maximum: Settings.monitor-most[root.setting];
+            step: root.step;
+            value: root.value;
+            enabled: Settings.editable;
+            picked(value) => { Settings.set-monitor(root.setting, round(value)); }
+        }
+        Text { width: 42px; text: root.value + root.unit; horizontal-alignment: right; vertical-alignment: center; color: Theme.dim; font-size: Theme.font; }
+    }
+}
+
+component PositionRow inherits Row {
+    in property <int> setting;
+    /// After the name of the place.
+    in property <string> more;
+    name: "Position";
+    explanation: Positions.names[Settings.monitor[root.setting]] + root.more;
+    PositionGrid { label: root.key; selected: Settings.monitor[root.setting]; enabled: Settings.editable; picked(place) => { Settings.set-monitor(root.setting, place); } }
+}
+
+/// The head of a card that is closed until it is pressed.
+component Fold inherits Press {
+    in-out property <bool> open;
+    text: root.open ? "Hide advanced settings" : "Show advanced settings";
+    height: Theme.control;
+    border-radius: Theme.radius;
+    clicked => { root.open = !root.open; }
+    HorizontalLayout {
+        Heading { text: "Advanced"; vertical-alignment: center; horizontal-stretch: 1; accessible-role: none; }
+        VerticalLayout { alignment: center; Icon { path: root.open ? Icons.up : Icons.down; tint: root.hover ? Theme.text : Theme.dim; } }
+    }
+}
+
+component WarningLabel inherits Rectangle {
+    horizontal-stretch: 0;
+    in property <string> text;
+    height: 24px;
+    border-radius: 5px;
+    border-width: 1px;
+    border-color: Theme.warning;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    HorizontalLayout {
+        padding-left: 8px;
+        padding-right: 8px;
+        spacing: 6px;
+        VerticalLayout { alignment: center; Icon { width: 14px; height: 14px; path: Icons.warning; tint: Theme.warning; } }
+        Text { text: root.text; color: Theme.warning; font-size: Theme.small; vertical-alignment: center; accessible-role: none; }
     }
 }
 
@@ -574,6 +667,16 @@ component CapturePage inherits Page {
             checked: Settings.vulkan-layer;
         }
     }
+    Card {
+        Fold { open <=> Settings.advanced; }
+        if Settings.advanced: SwitchRow {
+            name: "Allow the game hook in games with anti-cheat";
+            explanation: "Most people should leave this off. Those games are recorded through Windows capture.";
+            warning: Settings.hook-with-anti-cheat ? Settings.hook-games : "";
+            checked: Settings.hook-with-anti-cheat;
+            toggled(value) => { Settings.set-hook-with-anti-cheat(value); }
+        }
+    }
     ResetFoot { page: 1; name: "Capture"; }
 }
 
@@ -585,6 +688,7 @@ component GamesPage inherits Page {
             name: game.name;
             key: game.name;
             explanation: game.detail;
+            warning: game.warning;
             Button { text: "Change"; accessible-label: "Change " + game.name; enabled: Settings.editable; clicked => { Settings.focus-asked += 1; Settings.open-game(index); } }
         }
         if Settings.games.length == 0: Note { text: "No games yet. All games use the settings on the other pages."; }
@@ -635,6 +739,7 @@ component GamePage inherits Page {
             Text { text: Settings.game.name; color: Theme.text; font-size: Theme.heading; font-weight: 600; overflow: elide; }
             Note { text: Settings.game.exe; }
         }
+        if Settings.hook.used: VerticalLayout { alignment: center; WarningLabel { text: Settings.game.warning; } }
     }
     Card {
         Heading { text: "Capture"; }
@@ -655,6 +760,14 @@ component GamePage inherits Page {
             options: ["Default (Automatic)", "Windows capture", "Whole display"];
             selected: Settings.game-settings.capture;
             picked(choice) => { Settings.set-game-choice(1, choice); }
+        }
+        if Settings.hook-with-anti-cheat: SwitchRow {
+            name: "Use the game hook despite anti-cheat";
+            explanation: Settings.hook.explanation + (Settings.hook.possible ? " A Vulkan game keeps Windows capture even with this on." : "");
+            warning: Settings.hook.warning;
+            checked: Settings.hook.on;
+            enabled: Settings.editable && Settings.hook.possible;
+            toggled(value) => { Settings.set-game-hook(value); }
         }
     }
     Card {
@@ -779,6 +892,7 @@ component ShortcutsPage inherits Page {
         KeyRow { shortcut: 4; name: "Open the sidebar in a game"; explanation: Settings.overlay-sidebar ? "" : "The sidebar is off (see General)."; }
         KeyRow { shortcut: 7; name: "Open the tray menu"; explanation: "The same as a click on the icon near the clock."; }
         KeyRow { shortcut: 8; name: "Switch source"; explanation: "Between the game and the second source (see Capture)."; }
+        KeyRow { shortcut: 9; name: "Performance monitor"; explanation: "Off, bar, panel."; }
         KeyRow { shortcut: 6; name: "Push to talk (hold)"; explanation: Settings.microphone-mode == 1 ? "A single key or mouse button works." : "Used when the microphone is set to Push to talk."; }
         Foot { text: "Click a shortcut, then press the new keys. It works everywhere at once."; }
     }
@@ -862,6 +976,74 @@ component AppearancePage inherits Page {
     ResetFoot { page: 7; name: "Appearance"; }
 }
 
+component MonitorPage inherits Page {
+    Card {
+        Heading { text: "Monitor"; }
+        ChoiceRow {
+            first: true;
+            name: "Show";
+            key: "Show the monitor";
+            explanation: "The shortcut changes it in the game: off, bar, panel.";
+            options: ["Off", "Bar", "Panel"];
+            selected: Settings.monitor[0];
+            picked(choice) => { Settings.set-monitor(0, choice); }
+        }
+        ChoiceRow {
+            name: "Detail";
+            explanation: "For the bar and the panel.";
+            options: ["FPS", "FPS details", "FPS, CPU and GPU use", "Full details"];
+            selected: Settings.monitor[1];
+            picked(choice) => { Settings.set-monitor(1, choice); }
+        }
+        SwitchRow { flag: 30; name: "Graph"; explanation: "Frame times of the last 10 seconds. Not at the lowest detail."; checked: Settings.monitor-graph; enabled: Settings.editable && Settings.monitor[1] > 0; }
+        KeyRow { shortcut: 9; name: "Shortcut"; key: "Shortcut of the monitor"; }
+    }
+    Card {
+        Heading { text: "Look"; }
+        PositionRow { first: true; key: "Position of the monitor"; setting: 2; }
+        SliderRow { name: "Text size"; setting: 3; step: 1; unit: " px"; }
+        SliderRow { name: "Contrast"; setting: 4; unit: "%"; }
+        SliderRow { name: "Background opacity"; setting: 5; unit: "%"; }
+    }
+    Card {
+        Heading { text: "Status indicators"; }
+        SwitchRow { first: true; flag: 33; name: "Recording"; explanation: "A red dot and the length."; checked: Settings.indicate-recording; }
+        SwitchRow { flag: 34; name: "Instant replay"; checked: Settings.indicate-replay; }
+        SwitchRow { flag: 35; name: "Microphone"; checked: Settings.indicate-microphone; }
+        PositionRow { key: "Position of the status indicators"; setting: 6; more: ". They join the monitor when both share a corner."; }
+    }
+    Card {
+        Heading { text: "Games without the hook"; }
+        Row {
+            first: true;
+            name: "FPS in games without the hook";
+            explanation: Settings.fps-access == 2 ? "For games that Latch records through Windows capture." : "Windows asks once for administrator approval, then sign out and in. Every program you run then gets access to Windows performance data.";
+            warning: Settings.fps-access == 1 ? "Sign out of Windows and in again to finish." : "";
+            HorizontalLayout {
+                spacing: 16px;
+                HorizontalLayout {
+                    spacing: 8px;
+                    VerticalLayout { alignment: center; Rectangle { width: 8px; height: 8px; border-radius: 4px; background: Settings.fps-access == 2 ? Theme.ok : Settings.fps-access == 1 ? Theme.warning : Theme.faint; } }
+                    Text { text: Settings.fps-access == 2 ? "Allowed" : Settings.fps-access == 1 ? "Approved" : "Not allowed"; color: Theme.text; font-size: Theme.font; vertical-alignment: center; }
+                }
+                if Settings.fps-access != 1: Button {
+                    text: Settings.fps-access == 2 ? "Remove..." : "Allow...";
+                    accessible-label: self.text + " FPS in games without the hook";
+                    enabled: Settings.editable;
+                    clicked => { Settings.focus-asked += 1; Settings.set-fps-access(Settings.fps-access == 0); }
+                }
+            }
+        }
+        SwitchRow { flag: 36; name: "Show FPS in these games"; explanation: "Needs the approval above."; checked: Settings.fps-without-hook && Settings.fps-access != 0; enabled: Settings.editable && Settings.fps-access != 0; }
+    }
+    Card {
+        Heading { text: "Where it is visible"; }
+        SwitchRow { first: true; flag: 31; name: "Visible to other capture apps"; explanation: "OBS and Discord when they capture the display, and Latch's own display recordings. What is drawn inside a game cannot be hidden from them."; checked: Settings.monitor-visible; }
+        SwitchRow { flag: 32; name: "Draw it inside the game"; explanation: "Only in games with the Latch hook; costs the least FPS. Off, a window over the game is used there too."; checked: Settings.monitor-in-game; }
+    }
+    ResetFoot { page: 11; name: "Performance monitor"; }
+}
+
 component NotificationsPage inherits Page {
     property <bool> any: Settings.editable && Settings.notifications;
     property <bool> over-game: root.any && Settings.overlay-notifications;
@@ -873,11 +1055,12 @@ component NotificationsPage inherits Page {
     Card {
         Heading { text: "Which ones"; }
         SwitchRow { first: true; flag: 20; name: "Capture started or ended"; checked: Settings.notification-types[0]; enabled: root.any; }
-        SwitchRow { flag: 21; name: "Instant replay on or off"; checked: Settings.notification-types[1]; enabled: root.any; }
-        SwitchRow { flag: 22; name: "Replay saved"; checked: Settings.notification-types[2]; enabled: root.any; }
-        SwitchRow { flag: 23; name: "Recording started or saved"; checked: Settings.notification-types[3]; enabled: root.any; }
-        SwitchRow { flag: 24; name: "Screenshot saved"; checked: Settings.notification-types[4]; enabled: root.any; }
-        SwitchRow { flag: 25; name: "Problems"; explanation: "Something failed or was refused."; checked: Settings.notification-types[5]; enabled: root.any; }
+        SwitchRow { flag: 21; name: "Capture switched"; explanation: "To another source, or between the game hook and Windows capture."; checked: Settings.notification-types[1]; enabled: root.any; }
+        SwitchRow { flag: 22; name: "Instant replay on or off"; checked: Settings.notification-types[2]; enabled: root.any; }
+        SwitchRow { flag: 23; name: "Replay saved"; checked: Settings.notification-types[3]; enabled: root.any; }
+        SwitchRow { flag: 24; name: "Recording started or saved"; checked: Settings.notification-types[4]; enabled: root.any; }
+        SwitchRow { flag: 25; name: "Screenshot saved"; checked: Settings.notification-types[5]; enabled: root.any; }
+        SwitchRow { flag: 26; name: "Problems"; explanation: "Something failed or was refused."; checked: Settings.notification-types[6]; enabled: root.any; }
     }
     Card {
         Heading { text: "Over the game"; }
@@ -1022,7 +1205,7 @@ export component SettingsSidebar inherits VerticalLayout {
     for group in [
         { name: "Recording", pages: [{ page: 1, name: "Capture", icon: Icons.capture }, { page: 5, name: "Games", icon: Icons.game }, { page: 2, name: "Audio", icon: Icons.microphone }, { page: 3, name: "Shortcuts", icon: Icons.keyboard }] },
         { name: "Files", pages: [{ page: 8, name: "Storage", icon: Icons.storage }] },
-        { name: "App", pages: [{ page: 7, name: "Appearance", icon: Icons.appearance }, { page: 9, name: "Notifications", icon: Icons.notifications }, { page: 10, name: "Integrations", icon: Icons.integrations }, { page: 4, name: "General", icon: Icons.general }] },
+        { name: "App", pages: [{ page: 7, name: "Appearance", icon: Icons.appearance }, { page: 11, name: "Performance monitor", icon: Icons.monitor }, { page: 9, name: "Notifications", icon: Icons.notifications }, { page: 10, name: "Integrations", icon: Icons.integrations }, { page: 4, name: "General", icon: Icons.general }] },
     ]: VerticalLayout {
         spacing: 2px;
         HorizontalLayout { padding-left: 10px; padding-bottom: 4px; Group { text: group.name; } }
@@ -1057,7 +1240,7 @@ export component SettingsPage inherits Rectangle {
             padding-right: Theme.pad;
             spacing: 10px;
             Text {
-                text: root.searching ? "Search" : root.page == 1 ? "Capture" : root.page == 2 ? "Audio" : root.page == 3 ? "Shortcuts" : root.page == 5 ? "Games" : root.page == 7 ? "Appearance" : root.page == 8 ? "Storage" : root.page == 9 ? "Notifications" : root.page == 10 ? "Integrations" : "General";
+                text: root.searching ? "Search" : root.page == 1 ? "Capture" : root.page == 2 ? "Audio" : root.page == 3 ? "Shortcuts" : root.page == 5 ? "Games" : root.page == 7 ? "Appearance" : root.page == 8 ? "Storage" : root.page == 9 ? "Notifications" : root.page == 10 ? "Integrations" : root.page == 11 ? "Performance monitor" : "General";
                 color: Theme.text;
                 font-size: Theme.title;
                 font-weight: 600;
@@ -1109,6 +1292,7 @@ export component SettingsPage inherits Rectangle {
                     if !root.searching && root.page == 7: AppearancePage { }
                     if !root.searching && root.page == 8: StoragePage { }
                     if !root.searching && root.page == 9: NotificationsPage { }
+                    if !root.searching && root.page == 11: MonitorPage { }
                     if !root.searching && root.page == 10: IntegrationsPage { lost-focus => { Settings.focus-asked += 1; } }
                 }
                 Rectangle { }

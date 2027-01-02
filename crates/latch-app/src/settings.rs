@@ -8,22 +8,23 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use latch_shared::{
-    Appearance, AudioDeviceInfo, AudioTracks, CaptureSources, CaptureTarget, ControlCommand,
-    ControlRequest, DeviceView, EngineConfig, EngineStatus, ExportAudio, GameProfile, Hotkeys,
-    InterfaceSize, MIN_STORAGE_LIMIT_GB, MeterFeed, MeterLevel, MonitorInfo, NotificationGroup,
-    NotificationPosition, ProfileField, SecondSource, SidebarMonitor, SidebarMonitorView,
-    SidebarSide, VIDEO_CODECS, VideoCodec, captured_hotkey, clears_hotkey, device_view,
-    edit_config, fetch_audio_devices, fetch_config, format_warning, length_label, mebibytes,
-    memory_label, microphone_mode, parse_held_key, profile_choice, profile_summary, program_key,
-    request, second_source_view, set_microphone_mode, set_mixed_tracks, set_profile_choice,
-    sidebar_monitor_view, source_level, target_view,
+    AntiCheat, Appearance, AudioDeviceInfo, AudioTracks, CaptureSources, CaptureTarget,
+    ControlCommand, ControlRequest, DeviceView, EngineConfig, EngineStatus, ExportAudio, FpsAccess,
+    GameProfile, Hotkeys, InterfaceSize, MIN_STORAGE_LIMIT_GB, MeterFeed, MeterLevel,
+    MonitorConfig, MonitorInfo, MonitorSetting, MonitorViewFollower, NotificationGroup,
+    NotificationPosition, ProfileField, ProtectedProgram, SecondSource, SidebarMonitor,
+    SidebarMonitorView, SidebarSide, VIDEO_CODECS, VideoCodec, captured_hotkey, clears_hotkey,
+    device_view, edit_config, fetch_audio_devices, fetch_config, format_warning, length_label,
+    mebibytes, memory_label, microphone_mode, parse_held_key, profile_choice, profile_summary,
+    program_key, request, second_source_view, set_microphone_mode, set_mixed_tracks,
+    set_profile_choice, sidebar_monitor_view, source_level, target_view,
 };
 use slint::{ComponentHandle, Global, Model, ModelRc, SharedString, Timer, TimerMode, Weak};
 
 use crate::{
-    App, FoundSetting, GameDefaults, GameRow, GameSettings, NumberSetting, Settings, Theme,
-    app_window, editor, gallery, library, model, plain, refill, send, share_page, start_engine,
-    update_page,
+    App, FoundSetting, GameDefaults, GameRow, GameSettings, HookSetting, NumberSetting, Settings,
+    Theme, app_window, editor, gallery, library, model, plain, refill, send, share_page,
+    start_engine, update_page,
 };
 
 /// `App.page` of the pages named here.
@@ -35,6 +36,7 @@ const GAMES_PAGE: i32 = 5;
 const APPEARANCE_PAGE: i32 = 7;
 const STORAGE_PAGE: i32 = 8;
 const NOTIFICATIONS_PAGE: i32 = 9;
+const MONITOR_PAGE: i32 = 11;
 
 /// The fields that are typed in, in the order of `Settings.numbers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +172,8 @@ fn profile_mut<'a>(
 type Edit = Arc<dyn Fn(&mut EngineConfig) -> Result<(), String> + Send + Sync>;
 
 enum Job {
-    Change(Edit),
+    /// With the slider it comes from, if any.
+    Change(Edit, Option<MonitorSetting>),
     Refresh,
 }
 
@@ -180,6 +183,10 @@ enum Question {
     Reset,
     CtrlAltKeys,
     Update,
+    /// The game hook in games with anti-cheat.
+    AllowHook,
+    /// The same in this game (`program_key`).
+    HookGame(String),
 }
 
 /// Of the files in the library, in bytes.
@@ -201,6 +208,8 @@ struct State {
     busy: bool,
     /// The change that is being stored.
     storing: Option<JoinHandle<()>>,
+    /// Something was stored that the library may depend on.
+    library_stale: bool,
     /// Typed, valid and not stored yet.
     draft: Option<(Field, String)>,
     /// `program_key` of the game whose settings are open.
@@ -213,6 +222,9 @@ struct State {
     second_sources: Vec<SecondSource>,
     /// The format of the running capture and whether it is in HDR, as the engine has told last.
     running_format: Option<(VideoCodec, bool)>,
+    /// Programs with anti-cheat, as the engine has told last.
+    protected: Vec<ProtectedProgram>,
+    view: MonitorViewFollower,
     devices: Vec<AudioDeviceInfo>,
     usage: Usage,
     meters: MeterFeed,
@@ -229,7 +241,7 @@ impl State {
         let mut config = self.confirmed.clone();
         if let Some(config) = &mut config {
             for job in &self.jobs {
-                if let Job::Change(edit) = job {
+                if let Job::Change(edit, _) = job {
                     let _ = edit(config);
                 }
             }
@@ -237,8 +249,23 @@ impl State {
         self.config = config;
     }
 
+    /// Takes over the monitor's view from the status, unless an answer is still to come: it is done again then.
+    fn follow_view(&mut self) -> bool {
+        if self.busy || !self.jobs.is_empty() {
+            return false;
+        }
+        let Some(config) = &mut self.config else {
+            return false;
+        };
+        let changed = self.view.follow(config);
+        if changed && let Some(confirmed) = &mut self.confirmed {
+            confirmed.monitor.view = config.monitor.view;
+        }
+        changed
+    }
+
     fn changing(&self) -> bool {
-        self.storing.is_some() || self.jobs.iter().any(|job| matches!(job, Job::Change(_)))
+        self.storing.is_some() || self.jobs.iter().any(|job| matches!(job, Job::Change(..)))
     }
 }
 
@@ -306,12 +333,102 @@ fn memory_need(config: &EngineConfig) -> (String, String) {
     (format!("about {}", megabytes_label(bytes / 1e6)), warning)
 }
 
-fn game_row(profile: &GameProfile) -> GameRow {
+fn game_name(profile: &GameProfile) -> &str {
     let exe = profile.exe.trim();
+    exe.strip_suffix(".exe").unwrap_or(exe)
+}
+
+fn game_row(profile: &GameProfile, hook_allowed: bool) -> GameRow {
+    let exe = profile.exe.trim();
+    let hooked = uses_hook(profile, hook_allowed);
+    // The warning says it already, and without the permission it does nothing.
+    let others = GameProfile {
+        hook_despite_anti_cheat: false,
+        ..profile.clone()
+    };
+    let bare = GameProfile {
+        exe: profile.exe.clone(),
+        ..Default::default()
+    };
     GameRow {
-        name: exe.strip_suffix(".exe").unwrap_or(exe).into(),
+        name: game_name(profile).into(),
         exe: exe.into(),
-        detail: format!("{exe} · {}", profile_summary(profile)).into(),
+        detail: if hooked && others == bare {
+            exe.into()
+        } else {
+            format!("{exe} · {}", profile_summary(&others)).into()
+        },
+        warning: if hooked {
+            "Hook used despite anti-cheat".into()
+        } else {
+            "".into()
+        },
+    }
+}
+
+/// Whether the hook is loaded into this game although it has anti-cheat. `allowed`: the general setting.
+fn uses_hook(profile: &GameProfile, allowed: bool) -> bool {
+    allowed && profile.hook_despite_anti_cheat && profile.capture.is_none()
+}
+
+/// Sets the general permission. It never enables a game, and without it none stays enabled.
+fn allow_hook(config: &mut EngineConfig, allowed: bool) {
+    if config.allow_hook_with_anti_cheat == allowed && allowed {
+        return;
+    }
+    config.allow_hook_with_anti_cheat = allowed;
+    for profile in &mut config.game_profiles {
+        profile.hook_despite_anti_cheat = false;
+    }
+}
+
+/// `evidence` is an `AntiCheat` in words.
+fn evidence_text(evidence: &str) -> String {
+    if evidence == AntiCheat::KnownGame.to_string() {
+        "This game is known to have anti-cheat.".into()
+    } else if let Some(file) = evidence.strip_prefix("file ") {
+        format!("Anti-cheat found in the game's folder: {file}.")
+    } else if let Some(module) = evidence.strip_prefix("module ") {
+        format!("Anti-cheat found in the running game: {module}.")
+    } else {
+        format!("Anti-cheat found: {evidence}.")
+    }
+}
+
+/// The switch of a game for the hook despite anti-cheat, once that is allowed in general.
+fn hook_setting(
+    profile: &GameProfile,
+    protected: &[ProtectedProgram],
+    allowed: bool,
+) -> HookSetting {
+    let on = profile.hook_despite_anti_cheat;
+    let used = uses_hook(profile, allowed);
+    let key = program_key(&profile.exe);
+    let found = protected.iter().find(|p| program_key(&p.exe) == key);
+    HookSetting {
+        on,
+        possible: on || found.is_some(),
+        used,
+        explanation: match found {
+            Some(program) => evidence_text(&program.evidence).into(),
+            None => "No anti-cheat was found in this game so far. Latch looks for it when it captures the game.".into(),
+        },
+        warning: match (on, used) {
+            (_, true) => "Your account can be banned. Turning this off goes on with Windows capture at once: a recording is saved first, the replay starts anew. The hook stays in the game, idle, until the game ends.".into(),
+            (true, false) => "Not used with the capture method chosen above.".into(),
+            _ => "".into(),
+        },
+    }
+}
+
+fn hook_games(profiles: &[GameProfile]) -> String {
+    let games = profiles.iter().filter(|p| p.hook_despite_anti_cheat);
+    let games: Vec<&str> = games.map(game_name).collect();
+    if games.is_empty() {
+        "No game uses it yet. Turn it on in Games, in the settings of the game.".into()
+    } else {
+        let games = games.join(", ");
+        format!("On for {games}. Turning this off turns it off there too, at once.")
     }
 }
 
@@ -346,12 +463,13 @@ fn hotkey_mut(keys: &mut Hotkeys, index: usize) -> Option<&mut String> {
         &mut keys.push_to_talk,
         &mut keys.open_popup,
         &mut keys.switch_source,
+        &mut keys.toggle_monitor,
     ]
     .into_iter()
     .nth(index)
 }
 
-const HOTKEY_NAMES: [&str; 8] = [
+const HOTKEY_NAMES: [&str; 9] = [
     "Save replay",
     "Start or stop recording",
     "Instant replay on or off",
@@ -360,11 +478,13 @@ const HOTKEY_NAMES: [&str; 8] = [
     "Push to talk (hold)",
     "Open the tray menu",
     "Switch source",
+    "Performance monitor",
 ];
 const PUSH_TO_TALK: i32 = 6;
-/// These two may have no keys.
+/// These may have no keys.
 const OPEN_POPUP: i32 = 7;
 const SWITCH_SOURCE: i32 = 8;
+const TOGGLE_MONITOR: i32 = 9;
 
 /// Shortcuts with the same keys. That of the sidebar only counts while the sidebar is on.
 fn hotkey_warnings(keys: &[String], sidebar: bool) -> Vec<String> {
@@ -405,7 +525,7 @@ fn pressed_keys(
             _ => Err("Only push to talk can be a mouse button."),
         };
     }
-    if [OPEN_POPUP, SWITCH_SOURCE].contains(&field) && clears_hotkey(text) {
+    if [OPEN_POPUP, SWITCH_SOURCE, TOGGLE_MONITOR].contains(&field) && clears_hotkey(text) {
         return Ok(Some(String::new()));
     }
     // Ctrl, Alt, Shift and the Windows keys on their own, as Slint reports them.
@@ -419,25 +539,38 @@ fn pressed_keys(
 }
 
 /// The Ctrl+Alt shortcuts, with the push to talk key of `keys` and those for the tray menu and the
-/// source switch.
+/// source switch. The performance monitor gets one too, unless the user has taken its keys away.
 fn ctrl_alt_keys(keys: &Hotkeys) -> Hotkeys {
+    let preset = Hotkeys::ctrl_alt();
     Hotkeys {
         push_to_talk: keys.push_to_talk.clone(),
         open_popup: keys.open_popup.clone(),
         switch_source: keys.switch_source.clone(),
-        ..Hotkeys::ctrl_alt()
+        toggle_monitor: if keys.toggle_monitor.is_empty() {
+            String::new()
+        } else {
+            preset.toggle_monitor.clone()
+        },
+        ..preset
     }
 }
 
 /// Whether the shortcuts that the Ctrl+Alt preset replaces are neither the defaults nor its own.
 fn own_shortcuts(keys: &Hotkeys) -> bool {
-    let latch = Hotkeys {
+    let presets = [Hotkeys::default(), Hotkeys::ctrl_alt()];
+    // Settings from before the performance monitor have its default key beside the Ctrl+Alt ones.
+    let own_monitor = !keys.toggle_monitor.is_empty()
+        && presets
+            .iter()
+            .all(|preset| preset.toggle_monitor != keys.toggle_monitor);
+    let others = presets.map(|preset| Hotkeys {
         push_to_talk: keys.push_to_talk.clone(),
         open_popup: keys.open_popup.clone(),
         switch_source: keys.switch_source.clone(),
-        ..Hotkeys::default()
-    };
-    *keys != latch && *keys != ctrl_alt_keys(keys)
+        toggle_monitor: keys.toggle_monitor.clone(),
+        ..preset
+    });
+    own_monitor || !others.contains(keys)
 }
 
 /// Whether a reset of the shortcuts would lose keys the user has chosen.
@@ -446,6 +579,7 @@ fn reset_loses_keys(keys: &Hotkeys) -> bool {
         || keys.push_to_talk != Hotkeys::default().push_to_talk
         || !keys.open_popup.is_empty()
         || !keys.switch_source.is_empty()
+        || keys.toggle_monitor.is_empty()
 }
 
 /// Sets everything on a page back to the defaults, on the Games page that of the open `game`.
@@ -463,6 +597,7 @@ fn reset_page(config: &mut EngineConfig, page: i32, game: Option<&str>) -> Resul
             config.auto_capture = default.auto_capture;
             config.auto_capture_ignore = default.auto_capture_ignore;
             config.vulkan_layer = default.vulkan_layer;
+            allow_hook(config, false);
         }
         AUDIO_PAGE => {
             config.audio = default.audio;
@@ -495,6 +630,10 @@ fn reset_page(config: &mut EngineConfig, page: i32, game: Option<&str>) -> Resul
             config.notification_types = default.notification_types;
             config.notification_position = default.notification_position;
             config.notification_seconds = default.notification_seconds;
+        }
+        MONITOR_PAGE => {
+            config.monitor = default.monitor;
+            config.status_indicators = default.status_indicators;
         }
         _ => return Err("this page has no settings".into()),
     }
@@ -550,6 +689,9 @@ const ELSEWHERE: &[Entry] = &[
     entry(share_page::PAGE, "Destinations", "Destinations", "", "integration share discord favourite rename remove"),
 ];
 
+/// Its row is hidden until the card is opened.
+const ANTI_CHEAT_KEY: &str = "Allow the game hook in games with anti-cheat";
+
 /// Everything the search finds. A test compares it with the rows in settings.slint.
 #[rustfmt::skip]
 const INDEX: &[Entry] = &[
@@ -569,6 +711,7 @@ const INDEX: &[Entry] = &[
     entry(CAPTURE_PAGE, "Switch source", "Return when the game is in front", "Goes back to the game by itself.", "switch source automatic"),
     entry(CAPTURE_PAGE, "Switch source", "Keep capturing after the game closes", "Off, the capture ends with the game. On, no other game is captured by itself meanwhile.", "switch source"),
     entry(CAPTURE_PAGE, "Vulkan games", "Use the Latch Vulkan layer", "Loads into every Vulkan app, including games with anti-cheat. Without it, Windows capture is used.", "hook"),
+    entry(CAPTURE_PAGE, "Advanced", ANTI_CHEAT_KEY, "Most people should leave this off. Those games are recorded through Windows capture.", "anticheat protected ban eac battleye"),
     entry(GAMES_PAGE, "Add a game", "Add a game", "Pick an open program or type its name.", "program own settings per game profile"),
     entry(AUDIO_PAGE, "Game sound", "Record system sound", "Everything you hear, at the level the device delivers.", "audio desktop speakers"),
     entry(AUDIO_PAGE, "Game sound", "System sound device", "An output device, or a mixer input.", "audio speakers headphones output").named("Device"),
@@ -585,6 +728,7 @@ const INDEX: &[Entry] = &[
     entry(SHORTCUTS_PAGE, "Shortcuts", "Open the sidebar in a game", "", "hotkey keys overlay"),
     entry(SHORTCUTS_PAGE, "Shortcuts", "Open the tray menu", "The same as a click on the icon near the clock.", "hotkey keys popup"),
     entry(SHORTCUTS_PAGE, "Shortcuts", "Switch source", "Between the game and the second source (see Capture).", "hotkey keys display desktop"),
+    entry(SHORTCUTS_PAGE, "Shortcuts", "Performance monitor", "Off, bar, panel.", "hotkey keys fps overlay"),
     entry(SHORTCUTS_PAGE, "Shortcuts", "Push to talk (hold)", "Used when the microphone is set to Push to talk.", "hotkey keys voice mic mouse button"),
     entry(STORAGE_PAGE, "Folder", "Save to", "One folder per game. Existing files are not moved.", "output directory location path drive"),
     entry(STORAGE_PAGE, "Storage limit", "Keep at most", "Over the limit, the oldest recordings are deleted for good, not moved to the Recycle Bin.", "space disk gb"),
@@ -595,9 +739,26 @@ const INDEX: &[Entry] = &[
     entry(APPEARANCE_PAGE, "Look", "Storage in the collapsed sidebar", "Shows how full the drive or the storage limit is.", "bar ring circle progress space disk"),
     entry(APPEARANCE_PAGE, "Library", "Play a preview under the mouse", "Silent. Turn it off to save processor time.", "hover video"),
     entry(APPEARANCE_PAGE, "Library", "Time format", "Under a day heading and in Details the exact time is shown.", "date ago relative"),
+    entry(MONITOR_PAGE, "Monitor", "Show the monitor", "The shortcut changes it in the game: off, bar, panel.", "fps counter overlay hud statistics").named("Show"),
+    entry(MONITOR_PAGE, "Monitor", "Detail", "For the bar and the panel.", "fps cpu gpu use temperature memory 1% low level"),
+    entry(MONITOR_PAGE, "Monitor", "Graph", "Frame times of the last 10 seconds. Not at the lowest detail.", "fps chart stutter"),
+    entry(MONITOR_PAGE, "Monitor", "Shortcut of the monitor", "", "hotkey keys fps").named("Shortcut"),
+    entry(MONITOR_PAGE, "Look", "Position of the monitor", "", "corner top bottom left right centre").named("Position"),
+    entry(MONITOR_PAGE, "Look", "Text size", "", "font larger smaller"),
+    entry(MONITOR_PAGE, "Look", "Contrast", "", "text brightness fade"),
+    entry(MONITOR_PAGE, "Look", "Background opacity", "", "transparent transparency"),
+    entry(MONITOR_PAGE, "Status indicators", "Recording", "A red dot and the length.", "mark icon overlay"),
+    entry(MONITOR_PAGE, "Status indicators", "Instant replay", "", "mark icon overlay buffer"),
+    entry(MONITOR_PAGE, "Status indicators", "Microphone", "", "mark icon overlay voice mic"),
+    entry(MONITOR_PAGE, "Status indicators", "Position of the status indicators", "They join the monitor when both share a corner.", "top bottom left right centre").named("Position"),
+    entry(MONITOR_PAGE, "Games without the hook", "FPS in games without the hook", "Windows asks once for administrator approval, then sign out and in. Every program you run then gets access to Windows performance data.", "allow permission admin etw"),
+    entry(MONITOR_PAGE, "Games without the hook", "Show FPS in these games", "Needs the approval above.", "without hook"),
+    entry(MONITOR_PAGE, "Where it is visible", "Visible to other capture apps", "OBS and Discord when they capture the display, and Latch's own display recordings. What is drawn inside a game cannot be hidden from them.", "stream hide"),
+    entry(MONITOR_PAGE, "Where it is visible", "Draw it inside the game", "Only in games with the Latch hook; costs the least FPS. Off, a window over the game is used there too.", "overlay performance"),
     entry(NOTIFICATIONS_PAGE, "Notifications", "Show notifications", "Saved replays, recordings and errors.", "messages"),
     entry(NOTIFICATIONS_PAGE, "Notifications", "Show them over the game", "When off, Windows shows them, but not during Do not disturb.", "overlay"),
     entry(NOTIFICATIONS_PAGE, "Which ones", "Capture started or ended", "", "game"),
+    entry(NOTIFICATIONS_PAGE, "Which ones", "Capture switched", "To another source, or between the game hook and Windows capture.", "wgc change display window"),
     entry(NOTIFICATIONS_PAGE, "Which ones", "Instant replay on or off", "", "buffer"),
     entry(NOTIFICATIONS_PAGE, "Which ones", "Replay saved", "", "clip"),
     entry(NOTIFICATIONS_PAGE, "Which ones", "Recording started or saved", "", "video"),
@@ -623,6 +784,7 @@ fn page_name(page: i32) -> &'static str {
         APPEARANCE_PAGE => "Appearance",
         STORAGE_PAGE => "Storage",
         NOTIFICATIONS_PAGE => "Notifications",
+        MONITOR_PAGE => "Performance monitor",
         share_page::PAGE => "Integrations",
         _ => "General",
     }
@@ -747,7 +909,10 @@ pub fn show_status(ui: &App, status: Option<&EngineStatus>) {
     let Some(status) = status else {
         page.set_vulkan_restart(false);
         page.set_format_warning("".into());
-        STATE.with_borrow_mut(|state| state.running_format = None);
+        STATE.with_borrow_mut(|state| {
+            state.running_format = None;
+            state.view.tell(None);
+        });
         if STATE.with_borrow_mut(|state| state.draft.take()).is_some() {
             ui.set_notice("Latch is not running. What was typed last is not saved.".into());
         }
@@ -767,7 +932,26 @@ pub fn show_status(ui: &App, status: Option<&EngineStatus>) {
         {
             config.capture_target = status.capture_target.clone();
         }
+        state.view.tell(status.monitor_view);
+        if state.follow_view()
+            && let Some(config) = &state.config
+        {
+            show_monitor(&page, config);
+        }
     });
+    page.set_fps_access(match status.fps_access {
+        FpsAccess::NotAllowed => 0,
+        FpsAccess::SignInAgain => 1,
+        FpsAccess::Allowed => 2,
+    });
+    let config = STATE.with_borrow_mut(|state| {
+        let same = state.protected == status.protected_programs;
+        state.protected.clone_from(&status.protected_programs);
+        state.config.clone().filter(|_| !same)
+    });
+    if let Some(config) = config {
+        show_games(ui, &config);
+    }
     show_target(&page);
     show_format(&page);
     show_resettable(&page);
@@ -779,7 +963,7 @@ fn show_resettable(page: &Settings) {
     let shown = STATE.with_borrow(|state| {
         let config = state.config.as_ref()?;
         let game = state.game.as_deref();
-        let pages = (0..=NOTIFICATIONS_PAGE).map(|page| resettable(config, page, game, autostart));
+        let pages = (0..=MONITOR_PAGE).map(|page| resettable(config, page, game, autostart));
         let keys = &config.hotkeys;
         Some((pages.collect(), ctrl_alt_keys(keys) == *keys))
     });
@@ -986,7 +1170,11 @@ fn show_numbers(page: &Settings, config: &EngineConfig, game: Option<&GameProfil
 
 fn show_games(ui: &App, config: &EngineConfig) {
     let page = ui.global::<Settings>();
-    let games = config.game_profiles.iter().map(game_row).collect();
+    let allowed = config.allow_hook_with_anti_cheat;
+    page.set_hook_with_anti_cheat(allowed);
+    page.set_hook_games(hook_games(&config.game_profiles).into());
+    let games = config.game_profiles.iter();
+    let games = games.map(|profile| game_row(profile, allowed)).collect();
     page.set_games(refill(page.get_games(), games));
     let open = STATE.with_borrow_mut(|state| {
         let mut profiles = config.game_profiles.iter();
@@ -1005,7 +1193,8 @@ fn show_games(ui: &App, config: &EngineConfig) {
         }
         return;
     };
-    page.set_game(game_row(profile));
+    page.set_game(game_row(profile, allowed));
+    page.set_hook(STATE.with_borrow(|state| hook_setting(profile, &state.protected, allowed)));
     let [
         auto_capture,
         capture,
@@ -1032,6 +1221,25 @@ fn show_games(ui: &App, config: &EngineConfig) {
     });
 }
 
+fn show_monitor(page: &Settings, config: &EngineConfig) {
+    let values = MonitorSetting::ALL.map(|setting| setting.get(config));
+    page.set_monitor(refill(page.get_monitor(), values.to_vec()));
+    let MonitorConfig {
+        graph,
+        visible_to_capture,
+        fps_without_hook,
+        draw_in_game,
+        ..
+    } = config.monitor;
+    page.set_monitor_graph(graph);
+    page.set_monitor_visible(visible_to_capture);
+    page.set_monitor_in_game(draw_in_game);
+    page.set_fps_without_hook(fps_without_hook);
+    page.set_indicate_recording(config.status_indicators.recording);
+    page.set_indicate_replay(config.status_indicators.replay);
+    page.set_indicate_microphone(config.status_indicators.microphone);
+}
+
 fn show(ui: &App) {
     let Some(mut config) = STATE.with_borrow(|state| state.config.clone()) else {
         return;
@@ -1042,6 +1250,7 @@ fn show(ui: &App) {
     show_target(&page);
     show_sidebar_monitor(&page);
     show_second_source(&page);
+    show_monitor(&page, &config);
     page.set_return_with_game(config.source_switch.return_with_game);
     page.set_keep_after_game(config.source_switch.keep_after_game);
     show_format(&page);
@@ -1107,7 +1316,8 @@ fn next_job(ui: &App) {
         }
         match state.jobs.pop_front() {
             None => return,
-            Some(Job::Change(edit)) => {
+            Some(Job::Change(edit, slider)) => {
+                state.library_stale |= slider.is_none();
                 state.storing = Some(std::thread::spawn(move || {
                     let outcome = edit_config(|config| edit(config));
                     let _ = weak.upgrade_in_event_loop(move |ui| stored(&ui, outcome));
@@ -1159,6 +1369,7 @@ fn loaded(
             Some(Err(error)) if page.get_online() => ui.set_notice(plain(error).into()),
             _ => {}
         }
+        state.follow_view();
     });
     show(ui);
     next_job(ui);
@@ -1166,10 +1377,10 @@ fn loaded(
 
 /// The engine has answered to a change.
 fn stored(ui: &App, outcome: Result<(EngineConfig, Vec<String>), String>) {
-    let last = STATE.with_borrow_mut(|state| {
+    let library_stale = STATE.with_borrow_mut(|state| {
         state.busy = false;
         state.storing = None;
-        !state.changing()
+        !state.changing() && std::mem::take(&mut state.library_stale)
     });
     match outcome {
         Ok((config, restart)) => {
@@ -1183,6 +1394,7 @@ fn stored(ui: &App, outcome: Result<(EngineConfig, Vec<String>), String>) {
             STATE.with_borrow_mut(|state| {
                 state.confirmed = Some(config);
                 state.restore();
+                state.follow_view();
             });
             show(ui);
         }
@@ -1194,7 +1406,7 @@ fn stored(ui: &App, outcome: Result<(EngineConfig, Vec<String>), String>) {
             refresh(&ui.as_weak());
         }
     }
-    if last {
+    if library_stale {
         gallery::refresh(&ui.as_weak());
     }
     next_job(ui);
@@ -1206,10 +1418,20 @@ fn change(
     edit: impl Fn(&mut EngineConfig) -> Result<(), String> + Send + Sync + 'static,
 ) {
     commit(ui);
-    submit(ui, Arc::new(edit));
+    submit(ui, Arc::new(edit), None);
 }
 
-fn submit(ui: &App, edit: Edit) {
+/// A slider sends many values while it is dragged: one that still waits is replaced by the next.
+fn set_monitor(ui: &App, setting: MonitorSetting, value: i32) {
+    commit(ui);
+    let edit = Arc::new(move |config: &mut EngineConfig| {
+        setting.set(config, value);
+        Ok(())
+    });
+    submit(ui, edit, setting.slides().then_some(setting));
+}
+
+fn submit(ui: &App, edit: Edit, slider: Option<MonitorSetting>) {
     if !ui.global::<Settings>().get_editable() {
         return;
     }
@@ -1218,7 +1440,13 @@ fn submit(ui: &App, edit: Edit) {
         edit(&mut config)?;
         config.validate()?;
         state.config = Some(config);
-        state.jobs.push_back(Job::Change(edit));
+        if slider.is_some()
+            && let Some(Job::Change(_, last)) = state.jobs.back()
+            && *last == slider
+        {
+            state.jobs.pop_back();
+        }
+        state.jobs.push_back(Job::Change(edit, slider));
         Ok::<(), String>(())
     });
     ui.set_notice(tried.err().unwrap_or_default().into());
@@ -1252,7 +1480,7 @@ fn confirm(ui: &App) {
     if known {
         show_consequences(ui);
     } else {
-        submit(ui, edit);
+        submit(ui, edit, None);
     }
 }
 
@@ -1305,7 +1533,7 @@ pub fn finish() {
         let _ = storing.join();
     }
     let edits = jobs.into_iter().filter_map(|job| match job {
-        Job::Change(edit) => Some(edit),
+        Job::Change(edit, _) => Some(edit),
         Job::Refresh => None,
     });
     let draft = draft.filter(|(field, _)| *field != Field::Limit);
@@ -1335,6 +1563,7 @@ fn navigate(ui: &App, page: i32) {
     settings.set_game_open(false);
     settings.set_new_game("".into());
     settings.set_new_game_problem("".into());
+    settings.set_advanced(false);
     ui.set_page(page);
     check_meters(ui);
     if page == 0 {
@@ -1369,6 +1598,9 @@ fn open_result(ui: &App, index: usize) {
         return;
     };
     navigate(ui, found.page);
+    if found.key == ANTI_CHEAT_KEY {
+        ui.global::<Settings>().set_advanced(true);
+    }
     let weak = ui.as_weak();
     // The page has to be laid out before the row knows its place.
     Timer::single_shot(Duration::from_millis(60), move || {
@@ -1412,10 +1644,17 @@ fn set_flag(config: &mut EngineConfig, flag: i32, value: bool) -> Result<(), Str
             };
             return Ok(());
         }
-        20..=25 => {
+        20..=26 => {
             let group = NotificationGroup::ALL[(flag - 20) as usize];
             config.notification_types.switch(group)
         }
+        30 => &mut config.monitor.graph,
+        31 => &mut config.monitor.visible_to_capture,
+        32 => &mut config.monitor.draw_in_game,
+        33 => &mut config.status_indicators.recording,
+        34 => &mut config.status_indicators.replay,
+        35 => &mut config.status_indicators.microphone,
+        36 => &mut config.monitor.fps_without_hook,
         _ => return Err("unknown setting".into()),
     } = value;
     Ok(())
@@ -1542,7 +1781,66 @@ fn ask(page: &Settings, asked: Question, question: &str, detail: &str, yes: &str
     page.set_question(question.into());
     page.set_question_detail(detail.into());
     page.set_question_yes(yes.into());
+    page.set_asks_for_hook(false);
     page.set_asking(true);
+}
+
+/// Asks before the hook is allowed in general, or in the `game` with this name.
+fn ask_for_hook(page: &Settings, asked: Question, game: &str) {
+    STATE.with_borrow_mut(|state| state.asked = Some(asked));
+    page.set_hook_game(game.into());
+    page.set_asks_for_hook(true);
+    page.set_asking(true);
+}
+
+fn set_hook_with_anti_cheat(ui: &App, allowed: bool) {
+    if !allowed {
+        return change(ui, |config| {
+            allow_hook(config, false);
+            Ok(())
+        });
+    }
+    let page = ui.global::<Settings>();
+    if page.get_editable() {
+        ask_for_hook(&page, Question::AllowHook, "");
+    }
+}
+
+fn set_game_hook(ui: &App, on: bool) {
+    let Some(game) = STATE.with_borrow(|state| state.game.clone()) else {
+        return;
+    };
+    if !on {
+        return change(ui, move |config| {
+            profile_mut(config, Some(&game))?.hook_despite_anti_cheat = false;
+            Ok(())
+        });
+    }
+    let page = ui.global::<Settings>();
+    if page.get_editable() && page.get_hook().possible {
+        ask_for_hook(&page, Question::HookGame(game), &page.get_game().name);
+    }
+}
+
+/// Windows asks the user meanwhile; the status tells how it ended.
+fn set_fps_access(ui: &App, allowed: bool) {
+    ui.set_notice("".into());
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let command = ControlCommand::SetFpsAccess { allowed };
+        let outcome =
+            request(&ControlRequest::new(503, command)).and_then(|response| match response.ok {
+                true => Ok(()),
+                false => Err(response.error.unwrap_or_else(|| "command failed".into())),
+            });
+        let _ = weak.upgrade_in_event_loop(move |ui| match outcome {
+            Ok(()) => change(&ui, move |config| {
+                config.monitor.fps_without_hook = allowed;
+                Ok(())
+            }),
+            Err(error) => ui.set_notice(plain(error).into()),
+        });
+    });
 }
 
 pub fn ask_update(ui: &App) {
@@ -1578,7 +1876,11 @@ fn ask_reset(ui: &App) {
         GAMES_PAGE => page.get_game().name,
         _ => page_name(open).into(),
     };
+    let hooked = page.get_hook_with_anti_cheat();
     let detail = match open {
+        CAPTURE_PAGE if hooked => {
+            "The list of programs that never start replay is emptied too, and no game with anti-cheat uses the hook any more. The other pages stay as they are."
+        }
         CAPTURE_PAGE => {
             "The list of programs that never start replay is emptied too. The other pages stay as they are."
         }
@@ -1591,6 +1893,10 @@ fn ask_reset(ui: &App) {
         STORAGE_PAGE => {
             r"The folder goes back to Videos\Latch, without a limit. No file is moved or deleted."
         }
+        MONITOR_PAGE if page.get_fps_access() != 0 => {
+            "The approval of Windows for FPS in games without the hook stays, and so does the shortcut."
+        }
+        MONITOR_PAGE => "The shortcut stays as it is.",
         _ => "",
     };
     let question = format!("Reset {name} to defaults?");
@@ -1612,6 +1918,17 @@ fn answer(ui: &App, yes: bool) {
     match asked {
         Some(Question::Reset) => reset(ui, true),
         Some(Question::CtrlAltKeys) => use_ctrl_alt_keys(ui, true),
+        Some(Question::AllowHook) => change(ui, |config| {
+            allow_hook(config, true);
+            Ok(())
+        }),
+        Some(Question::HookGame(game)) => change(ui, move |config| {
+            if !config.allow_hook_with_anti_cheat {
+                return Err("The hook in games with anti-cheat was switched off elsewhere.".into());
+            }
+            profile_mut(config, Some(&game))?.hook_despite_anti_cheat = true;
+            Ok(())
+        }),
         Some(Question::Update) | None => {}
     }
 }
@@ -1709,6 +2026,12 @@ pub fn connect(ui: &App) {
     let page = ui.global::<Settings>();
     // Every row has its place from the start.
     page.set_numbers(model(vec![NumberSetting::default(); NUMBERS.len()]));
+    let (least, most) = MonitorSetting::ALL
+        .map(MonitorSetting::range)
+        .into_iter()
+        .unzip();
+    page.set_monitor_least(model(least));
+    page.set_monitor_most(model(most));
     /// Connects a callback to a function that gets the app first.
     macro_rules! on {
         ($page:ident.$event:ident, |$ui:ident $(, $argument:ident)*| $body:expr) => {{
@@ -1753,6 +2076,18 @@ pub fn connect(ui: &App) {
     on!(page.on_set_flag, |ui, flag, value| {
         change(ui, move |config| set_flag(config, flag, value))
     });
+    on!(page.on_set_monitor, |ui, setting, value| {
+        if let Some(&setting) = MonitorSetting::ALL.get(setting as usize) {
+            set_monitor(ui, setting, value);
+        }
+    });
+    on!(page.on_set_fps_access, |ui, allowed| set_fps_access(
+        ui, allowed
+    ));
+    on!(page.on_set_hook_with_anti_cheat, |ui, allowed| {
+        set_hook_with_anti_cheat(ui, allowed)
+    });
+    on!(page.on_set_game_hook, |ui, on| set_game_hook(ui, on));
     on!(page.on_set_mode, |ui, mode| set_mode(ui, mode));
     on!(page.on_pick_target, |ui, index| pick_target(
         ui,
@@ -1852,6 +2187,12 @@ pub fn connect(ui: &App) {
     ));
 }
 
+/// Nothing is being stored or read.
+#[cfg(test)]
+pub(crate) fn idle() -> bool {
+    STATE.with_borrow(|state| !state.busy && state.jobs.is_empty())
+}
+
 /// Shows these settings as if an engine had told them.
 #[cfg(test)]
 pub(crate) fn pretend(ui: &App, config: EngineConfig) {
@@ -1906,6 +2247,7 @@ mod tests {
                 name: "valheim".into(),
                 exe: "valheim.exe".into(),
                 detail: "valheim.exe".into(),
+                ..Default::default()
             }];
             let found = find(query, &games, false);
             found.iter().map(|found| found.name.to_string()).collect()
@@ -1971,6 +2313,25 @@ mod tests {
             overlay_sidebar: true,
             sidebar_side: SidebarSide::Right,
             sidebar_monitor: latch_shared::SidebarMonitor::Mouse,
+            monitor: MonitorConfig {
+                view: latch_shared::MonitorView::Panel,
+                detail: latch_shared::MonitorDetail::Full,
+                graph: false,
+                position: latch_shared::ScreenPosition::TopRight,
+                text_size: 16,
+                contrast: 70,
+                background: 40,
+                visible_to_capture: true,
+                fps_without_hook: true,
+                draw_in_game: false,
+            },
+            status_indicators: latch_shared::StatusIndicators {
+                recording: true,
+                replay: true,
+                microphone: true,
+                position: latch_shared::ScreenPosition::BottomLeft,
+            },
+            allow_hook_with_anti_cheat: true,
             vulkan_layer: true,
             auto_capture: false,
             auto_capture_ignore: vec!["obs64".into()],
@@ -2018,6 +2379,7 @@ mod tests {
                     exe: exe.into(),
                     auto_capture: Some(true),
                     capture: Some(latch_shared::GameCapture::Wgc),
+                    hook_despite_anti_cheat: true,
                     bitrate_mbps: Some(50),
                     replay_seconds: Some(60),
                     replay_memory_bytes: Some(512 << 20),
@@ -2067,6 +2429,9 @@ mod tests {
                     "auto_capture",
                     "auto_capture_ignore",
                     "vulkan_layer",
+                    "allow_hook_with_anti_cheat",
+                    // No game keeps the hook despite anti-cheat.
+                    "game_profiles",
                 ],
             ),
             (AUDIO_PAGE, vec!["audio", "export_audio"]),
@@ -2082,6 +2447,7 @@ mod tests {
                 ],
             ),
             (APPEARANCE_PAGE, vec!["appearance"]),
+            (MONITOR_PAGE, vec!["monitor", "status_indicators"]),
             (
                 NOTIFICATIONS_PAGE,
                 vec![
@@ -2104,7 +2470,11 @@ mod tests {
             assert_eq!(found, settings, "{page}");
             reset_page(&mut all, page, None).unwrap();
         }
-        assert_eq!(all.game_profiles, changed.game_profiles);
+        let mut profiles = changed.game_profiles.clone();
+        for profile in &mut profiles {
+            profile.hook_despite_anti_cheat = false;
+        }
+        assert_eq!(all.game_profiles, profiles);
         all.game_profiles.clear();
         assert_eq!(all, default);
         assert!(resettable(&default, GENERAL_PAGE, None, true));
@@ -2121,7 +2491,114 @@ mod tests {
                 assert_eq!(types.shows(other), other != group, "{flag}");
             }
         }
-        assert!(set_flag(&mut EngineConfig::default(), 26, false).is_err());
+        assert!(set_flag(&mut EngineConfig::default(), 27, false).is_err());
+    }
+
+    #[test]
+    fn every_monitor_switch_has_a_flag_of_its_own() {
+        let switches = |config: &EngineConfig| {
+            let (monitor, marks) = (&config.monitor, &config.status_indicators);
+            [
+                monitor.graph,
+                monitor.visible_to_capture,
+                monitor.draw_in_game,
+                marks.recording,
+                marks.replay,
+                marks.microphone,
+                monitor.fps_without_hook,
+            ]
+        };
+        for at in 0..7 {
+            let mut config = EngineConfig::default();
+            let mut expected = switches(&config);
+            expected[at] = !expected[at];
+            set_flag(&mut config, 30 + at as i32, expected[at]).unwrap();
+            assert_eq!(switches(&config), expected, "{at}");
+        }
+    }
+
+    #[test]
+    fn the_view_waits_for_the_answer_to_an_own_change() {
+        use latch_shared::MonitorView;
+        let mut state = State {
+            config: Some(EngineConfig::default()),
+            confirmed: Some(EngineConfig::default()),
+            busy: true,
+            ..Default::default()
+        };
+        state.view.tell(Some(MonitorView::Bar));
+        assert!(!state.follow_view(), "the answer replaces the settings");
+        state.busy = false;
+        assert!(state.follow_view());
+        // Also where a refused change goes back to.
+        state.restore();
+        assert_eq!(state.config.unwrap().monitor.view, MonitorView::Bar);
+    }
+
+    #[test]
+    fn the_hook_despite_anti_cheat_needs_both_switches() {
+        let mut config = EngineConfig::default();
+        config.game_profiles.push(GameProfile {
+            exe: "Ironvale.exe".into(),
+            hook_despite_anti_cheat: true,
+            ..Default::default()
+        });
+        assert_eq!(game_row(&config.game_profiles[0], false).warning, "");
+        // The general switch enables no game, and off it ends it for all.
+        allow_hook(&mut config, true);
+        assert!(!config.game_profiles[0].hook_despite_anti_cheat);
+        assert!(hook_games(&config.game_profiles).starts_with("No game uses it yet."));
+        config.game_profiles[0].hook_despite_anti_cheat = true;
+        allow_hook(&mut config, true);
+        let profile = &config.game_profiles[0];
+        assert!(profile.hook_despite_anti_cheat, "it was on already");
+        assert!(hook_games(&config.game_profiles).starts_with("On for Ironvale."));
+        let row = game_row(profile, true);
+        assert_eq!(row.detail, "Ironvale.exe");
+        assert_eq!(row.warning, "Hook used despite anti-cheat");
+        allow_hook(&mut config, false);
+        assert!(!config.game_profiles[0].hook_despite_anti_cheat);
+    }
+
+    #[test]
+    fn the_hook_switch_of_a_game_needs_anti_cheat_that_was_found() {
+        let mut profile = GameProfile {
+            exe: "Ironvale.exe".into(),
+            ..Default::default()
+        };
+        let protected = |evidence: AntiCheat| {
+            [ProtectedProgram {
+                exe: "ironvale".into(),
+                evidence: evidence.to_string(),
+            }]
+        };
+        let none = hook_setting(&profile, &[], true);
+        assert!(!none.possible && none.explanation.starts_with("No anti-cheat was found"));
+        for (evidence, text) in [
+            (
+                AntiCheat::KnownGame,
+                "This game is known to have anti-cheat.",
+            ),
+            (
+                AntiCheat::Module("easyanticheat_x64.dll".into()),
+                "Anti-cheat found in the running game: easyanticheat_x64.dll.",
+            ),
+            (
+                AntiCheat::File(r"D:\Games\Ironvale\EasyAntiCheat".into()),
+                "Anti-cheat found in the game's folder: EasyAntiCheat.",
+            ),
+        ] {
+            let found = hook_setting(&profile, &protected(evidence), true);
+            assert!(found.possible && !found.on);
+            assert_eq!(found.explanation, text);
+        }
+        // After a restart of the engine nothing is known, but it can still be switched off.
+        profile.hook_despite_anti_cheat = true;
+        let on = hook_setting(&profile, &[], true);
+        assert!(on.possible && on.used && on.warning.contains("banned"));
+        profile.capture = Some(latch_shared::GameCapture::Wgc);
+        let unused = hook_setting(&profile, &[], true);
+        assert!(unused.on && !unused.used && unused.warning.starts_with("Not used"));
     }
 
     #[test]
@@ -2173,7 +2650,13 @@ mod tests {
         assert_ne!(keys, own);
         assert_eq!((&*keys.push_to_talk, &*keys.open_popup), ("Mouse4", "F8"));
         assert_eq!(keys.switch_source, "F7");
-        // Recognised as the preset, until one of the five changes.
+        assert_eq!(keys.toggle_monitor, "Ctrl+Alt+M");
+        let without = Hotkeys {
+            toggle_monitor: String::new(),
+            ..own.clone()
+        };
+        assert_eq!(ctrl_alt_keys(&without).toggle_monitor, "", "taken away");
+        // Recognised as the preset, until one of its keys changes.
         assert_eq!(ctrl_alt_keys(&keys), keys);
         keys.screenshot = "F9".into();
         assert_ne!(ctrl_alt_keys(&keys), keys);
@@ -2182,14 +2665,15 @@ mod tests {
     #[test]
     fn only_the_optional_shortcuts_can_be_without_keys() {
         let none = [false; 4];
-        for field in [OPEN_POPUP, SWITCH_SOURCE] {
+        for field in [OPEN_POPUP, SWITCH_SOURCE, TOGGLE_MONITOR] {
             assert_eq!(pressed_keys(field, "\u{7f}", none), Ok(Some(String::new())));
         }
         let mut keys = Hotkeys::default();
-        let last = hotkey_mut(&mut keys, SWITCH_SOURCE as usize - 1).unwrap();
-        *last = "F7".into();
+        *hotkey_mut(&mut keys, SWITCH_SOURCE as usize - 1).unwrap() = "F7".into();
         assert_eq!(keys.switch_source, "F7");
-        assert_eq!(HOTKEY_NAMES.len(), SWITCH_SOURCE as usize);
+        *hotkey_mut(&mut keys, TOGGLE_MONITOR as usize - 1).unwrap() = "Alt+R".into();
+        assert_eq!(keys.toggle_monitor, "Alt+R");
+        assert_eq!(HOTKEY_NAMES.len(), TOGGLE_MONITOR as usize);
         assert!(reset_loses_keys(&keys) && !own_shortcuts(&keys));
         let same = ["F7", "F1", "F2", "F3", "F4", "F5", "F6", "F7"].map(String::from);
         assert!(hotkey_warnings(&same, false)[7].contains(HOTKEY_NAMES[0]));
@@ -2204,7 +2688,27 @@ mod tests {
             screenshot: "F9".into(),
             ..latch.clone()
         };
-        for (keys, own) in [(latch, false), (ctrl_alt, false), (own, true)] {
+        let own_monitor = Hotkeys {
+            toggle_monitor: "F9".into(),
+            ..latch.clone()
+        };
+        // Settings from before the performance monitor.
+        let older = Hotkeys {
+            toggle_monitor: latch.toggle_monitor.clone(),
+            ..ctrl_alt.clone()
+        };
+        let without = Hotkeys {
+            toggle_monitor: String::new(),
+            ..latch.clone()
+        };
+        assert!(!own_shortcuts(&without) && reset_loses_keys(&without));
+        for (keys, own) in [
+            (latch, false),
+            (ctrl_alt, false),
+            (older, false),
+            (own, true),
+            (own_monitor, true),
+        ] {
             assert_eq!(own_shortcuts(&keys), own, "{keys:?}");
             assert_eq!(reset_loses_keys(&keys), own, "{keys:?}");
             let talk = Hotkeys {
@@ -2238,7 +2742,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            game_row(&profile).detail,
+            game_row(&profile, false).detail,
             "valheim.exe · same as everywhere"
         );
         profile.bitrate_mbps = Some(50);

@@ -748,6 +748,15 @@ impl Input {
         mapper.run(d3d, texture, size, target, mapping)
     }
 
+    /// Whether the game's own frames are HDR10, as far as is known; `None` for Windows' capture.
+    pub fn game_is_hdr10(&self) -> Option<bool> {
+        let ten_bit = self
+            .seen
+            .is_some_and(|(_, _, format)| format == DXGI_FORMAT_R10G10B10A2_UNORM);
+        (self.origin == Origin::Hook)
+            .then(|| ten_bit && (self.forced || self.display.hdr && self.detection.pq))
+    }
+
     /// What the frame is; keeps track of changes of the frames and of the display.
     fn look(&mut self, d3d: &D3d11, texture: &ID3D11Texture2D) -> Kind {
         let mut description = D3D11_TEXTURE2D_DESC::default();

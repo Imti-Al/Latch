@@ -19,7 +19,7 @@ $env:APPDATA = "$work\appdata"
 @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; overlay_notifications = $false
    overlay_sidebar = $false; vulkan_layer = $false; recording_includes_replay = $false; capture_target = @{ mode = 'any_game' }
    audio = @{ system = $false; microphone = $false }
-   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_sidebar = 'Ctrl+Shift+F16' } } |
+   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19'; toggle_sidebar = 'Ctrl+Shift+F16' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 # Separate program names, so that a window source cannot mean the game.
 Copy-Item $app "$work\apps\switchgame.exe"; Copy-Item $app "$work\apps\secondwindow.exe"; Copy-Item $app "$work\apps\movingwindow.exe"

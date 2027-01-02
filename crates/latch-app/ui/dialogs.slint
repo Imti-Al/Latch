@@ -1,7 +1,7 @@
 // Questions and information over the library: details of a file, a new name, exporting several files.
 import { ScrollView } from "std-widgets.slint";
-import { Button, Chips, IconButton, ListRow, Note, TextField } from "../../latch-shared/ui/controls.slint";
-import { Icons } from "../../latch-shared/ui/icons.slint";
+import { Button, CheckBox, Chips, IconButton, ListRow, Note, Separator, TextField } from "../../latch-shared/ui/controls.slint";
+import { Icon, Icons } from "../../latch-shared/ui/icons.slint";
 import { Theme } from "../../latch-shared/ui/theme.slint";
 import { Library } from "library.slint";
 
@@ -39,6 +39,102 @@ export component Title inherits Text {
     color: Theme.text;
     font-size: Theme.heading;
     font-weight: 600;
+}
+
+component Words inherits Text {
+    color: Theme.text;
+    font-size: Theme.font;
+    wrap: word-wrap;
+    min-width: 0px;
+}
+
+component Point inherits HorizontalLayout {
+    in property <string> text;
+    padding-left: 6px;
+    spacing: 8px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: root.text;
+    Words { text: "•"; accessible-role: none; }
+    Words { text: root.text; horizontal-stretch: 1; accessible-role: none; }
+}
+
+/// Before the game hook is allowed where anti-cheat was found: in general, or with `game` in this one, which
+/// also has to be ticked. Cancel is what Enter does.
+export component HookQuestion inherits Rectangle {
+    in property <string> game;
+    in property <string> evidence;
+    callback answer(bool);
+    property <bool> one: root.game != "";
+    property <bool> sure;
+    property <int> tick-asked;
+    background: Theme.scrim;
+    TouchArea { }
+    Rectangle {
+        width: min(460px, root.width - 32px);
+        height: min(content.preferred-height, root.height - 32px);
+        border-radius: Theme.card-radius;
+        border-width: 1px;
+        border-color: root.one ? Theme.recording : Theme.line;
+        background: Theme.surface;
+        accessible-role: groupbox;
+        accessible-label: title.text;
+        Around { reached => { if (accept.enabled) { accept.focus(); } else { cancel.focus(); } } }
+        content := VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            HorizontalLayout {
+                spacing: 8px;
+                if root.one: VerticalLayout { alignment: center; Icon { width: 20px; height: 20px; path: Icons.warning; tint: Theme.recording; } }
+                title := Title {
+                    text: root.one ? "Use the hook in " + root.game + "?" : "Allow the hook in games with anti-cheat?";
+                    wrap: word-wrap;
+                    min-width: 0px;
+                    horizontal-stretch: 1;
+                }
+            }
+            ScrollView {
+                preferred-height: words.preferred-height;
+                words := VerticalLayout {
+                    width: parent.visible-width;
+                    alignment: start;
+                    spacing: 10px;
+                    if root.one: Words { text: "You could lose your " + root.game + " account for good."; font-weight: 600; }
+                    Words { text: root.one ? root.evidence + " Anti-cheat doesn't know Latch's hook and can take it for a cheat." : "Latch's hook isn't known to anti-cheat vendors."; }
+                    VerticalLayout {
+                        spacing: 4px;
+                        Point { text: "The game may refuse to start, crash or kick you."; }
+                        Point { text: "Your account may be banned permanently, on some games your hardware too."; }
+                        Point { text: "Latch can't prevent a ban or undo it."; }
+                    }
+                    Words {
+                        text: root.one ? "Recording already works in " + root.game + " through Windows capture, without this risk, and FPS too when it's allowed."
+                            : "You may not need it: recording already works in these games through Windows capture, without this risk, and FPS too when it's allowed.";
+                    }
+                    if !root.one: Words { text: "No game changes yet. You turn it on for each game in its own settings."; }
+                    if root.one: Words { text: "This applies to every program named " + root.game + ".exe."; }
+                    Words { text: "At your own risk."; font-weight: 600; }
+                }
+            }
+            if root.one: VerticalLayout {
+                spacing: 10px;
+                Separator { }
+                CheckBox { text: "I understand that my account can be banned"; checked <=> root.sure; summon: root.tick-asked; }
+            }
+            HorizontalLayout {
+                alignment: end;
+                spacing: 8px;
+                init => { cancel.focus(); }
+                cancel := Button { text: "Cancel"; clicked => { root.answer(false); } }
+                accept := Button {
+                    text: root.one ? "Use the hook anyway" : "Allow it";
+                    danger: root.one;
+                    enabled: !root.one || root.sure;
+                    clicked => { root.answer(true); }
+                }
+            }
+        }
+        Around { reached => { if (root.one) { root.tick-asked += 1; } else { cancel.focus(); } } }
+    }
 }
 
 /// `Library.dialog`: 1 info, 2 rename, 3 export.

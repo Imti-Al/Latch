@@ -2,7 +2,7 @@ import { ScrollView } from "std-widgets.slint";
 import { Button, Divider, ListRow } from "../../latch-shared/ui/controls.slint";
 import { Icons } from "../../latch-shared/ui/icons.slint";
 import { Theme } from "../../latch-shared/ui/theme.slint";
-import { Around, LibraryDialogs } from "dialogs.slint";
+import { Around, HookQuestion, LibraryDialogs } from "dialogs.slint";
 import { Editor } from "editor.slint";
 import { Library, LibraryPage, LibrarySidebar } from "library.slint";
 import { MainSidebar, StateCard, StorageCard } from "navigation.slint";
@@ -57,7 +57,8 @@ export component App inherits Window {
     background: Theme.background;
     default-font-size: Theme.font;
 
-    /// 0 library, 1 capture, 2 audio, 3 shortcuts, 4 general, 5 games, 6 player, 7 appearance, 8 storage, 9 notifications, 10 integrations
+    /// 0 library, 1 capture, 2 audio, 3 shortcuts, 4 general, 5 games, 6 player, 7 appearance, 8 storage, 9 notifications, 10 integrations,
+    /// 11 performance monitor
     in-out property <int> page: 0;
     /// The page of the settings that was open last.
     property <int> settings-page: 1;
@@ -381,7 +382,13 @@ export component App inherits Window {
 
         if Share.removing != "": RemoveQuestion { }
 
-        if Settings.asking: Question {
+        if Settings.asking && Settings.asks-for-hook: HookQuestion {
+            game: Settings.hook-game;
+            evidence: Settings.hook.explanation;
+            answer(yes) => { Settings.answer(yes); }
+        }
+
+        if Settings.asking && !Settings.asks-for-hook: Question {
             title: Settings.question;
             detail: Settings.question-detail;
             yes: Settings.question-yes;

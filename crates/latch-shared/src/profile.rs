@@ -188,6 +188,8 @@ pub struct GameProfile {
     /// `Some(true)` arms the program at any size, also while `auto_capture` is off.
     pub auto_capture: Option<bool>,
     pub capture: Option<GameCapture>,
+    /// Only with `EngineConfig::allow_hook_with_anti_cheat`: use the game hook although the game has anti-cheat.
+    pub hook_despite_anti_cheat: bool,
     pub bitrate_mbps: Option<u32>,
     pub replay_seconds: Option<u32>,
     pub replay_memory_bytes: Option<u64>,

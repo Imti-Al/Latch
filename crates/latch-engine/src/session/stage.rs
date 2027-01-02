@@ -23,6 +23,24 @@ pub(super) const FIRST: u32 = 1;
 /// For attaching to the game, and for the first picture of a new feed.
 const PATIENCE: Duration = Duration::from_secs(5);
 const RETRY: Duration = Duration::from_secs(1);
+/// How long a game may take until it presents.
+const LOADING: Duration = Duration::from_secs(300);
+
+/// The hook is in the game, which has presented nothing so far; Windows' capture runs meanwhile.
+pub(super) struct LateHook {
+    until: Instant,
+    /// As decided when the capture was armed: the risk of anti-cheat is accepted for this game.
+    despite: bool,
+}
+
+impl LateHook {
+    pub(super) fn new(despite: bool) -> Self {
+        Self {
+            until: Instant::now() + LOADING,
+            despite,
+        }
+    }
+}
 
 /// Tells a producer that can no longer capture the game from one that only rebuilds its slots.
 pub(super) struct FaultWatch {
@@ -310,6 +328,8 @@ struct Pending {
     open_at: Option<Instant>,
     /// Why the game's hook is given up; the user asked for nothing then.
     lost_hook: Option<String>,
+    /// Waits for the first picture of a hook (`Stage::late`); the user asked for nothing.
+    late: bool,
     /// The second source is gone, so there is nothing to stay on.
     must: bool,
 }
@@ -327,6 +347,7 @@ pub(super) struct Stage<'a> {
     pending: Option<Pending>,
     /// Given up while they were opening; what they still open is closed again.
     abandoned: Vec<Job>,
+    late: Option<LateHook>,
     game: Game,
     last_id: u32,
     front: ReturnWatch,
@@ -352,12 +373,42 @@ impl<'a> Stage<'a> {
             },
             pending: None,
             abandoned: Vec::new(),
+            late: None,
             game,
             last_id: FIRST,
             front: ReturnWatch::default(),
             front_checked: now,
             game_checked: now,
         }
+    }
+
+    /// Changes to the hook as soon as it delivers.
+    pub(super) fn wait_for_hook(mut self, late: Option<LateHook>) -> Self {
+        if late.is_some() {
+            self.late = late;
+            self.try_late_hook();
+        }
+        self
+    }
+
+    fn try_late_hook(&mut self) {
+        let mut pending = self.pending(Side::Game, true);
+        pending.late = true;
+        pending.open_at = Some(Instant::now() + RETRY);
+        self.pending = Some(pending);
+    }
+
+    /// Anti-cheat may have been loaded since the capture was armed, so the checks are made again.
+    fn hook_may_come(&self) -> bool {
+        self.late.as_ref().is_some_and(|late| {
+            Instant::now() < late.until
+                && crate::hook_capture::is_waiting(self.game.pid)
+                && crate::hook_policy::may_stay(
+                    self.game.pid,
+                    &self.shared.executable,
+                    late.despite,
+                )
+        })
     }
 
     /// Records until the session ends.
@@ -546,8 +597,11 @@ impl<'a> Stage<'a> {
             return Ok(());
         }
         // The change after a lost hook goes on when the game is asked for: it leads there.
-        let ours =
-            |pending: &Option<Pending>| pending.as_ref().is_some_and(|p| p.lost_hook.is_some());
+        let ours = |pending: &Option<Pending>| {
+            pending
+                .as_ref()
+                .is_some_and(|p| p.lost_hook.is_some() || p.late)
+        };
         let next = match (wanted, &self.live.side) {
             (None, _) => return Ok(()),
             (Some(Wanted::Game), Side::Game) if ours(&self.pending) => return Ok(()),
@@ -585,6 +639,7 @@ impl<'a> Stage<'a> {
             since: Instant::now(),
             open_at: Some(Instant::now()),
             lost_hook: None,
+            late: false,
             must: false,
         }
     }
@@ -619,10 +674,14 @@ impl<'a> Stage<'a> {
                 let _ = unsafe { shared.SetMultithreadProtected(true) };
             }
         }
+        if pending.late && !self.hook_may_come() {
+            return Err("the hook has nothing to capture".into());
+        }
         let wanted = Arc::new(AtomicBool::new(true));
         let still = wanted.clone();
         let pid = self.game.pid;
         let worker = if pending.by_hook {
+            // The policy decided when the capture was armed, and the hook has been in the game since then.
             let vulkan = self.game.hook == Some(GameBackend::VulkanLayer);
             std::thread::spawn(move || {
                 let dll = match vulkan {
@@ -642,6 +701,7 @@ impl<'a> Stage<'a> {
             let (video, id) = (self.video.clone(), pending.id);
             std::thread::spawn(move || {
                 with_winrt(|| {
+                    crate::monitor::leave_game();
                     let d3d = lock(&video)?.encoder.d3d().clone();
                     let display = display_of(source);
                     let mut wgc = WgcSource::open(&d3d, source, display.hdr)?;
@@ -774,6 +834,15 @@ impl<'a> Stage<'a> {
             // a swapchain that the hook could take.
             self.game.hook = None;
             self.shared.report(format!("{why}; using WGC"));
+            self.notify_switched("Windows capture");
+            return;
+        }
+        if pending.late {
+            self.late = None;
+            self.game.hook = Some(GameBackend::Hook);
+            self.shared
+                .note(format_args!("the game presents now; using {backend}"));
+            self.notify_switched("the game hook");
             return;
         }
         let (name, text) = match &self.live.side {
@@ -790,10 +859,20 @@ impl<'a> Stage<'a> {
         self.shared
             .note(format_args!("now capturing {name} ({backend})"));
         tray::notify_about(
-            Some(NotificationGroup::Capture),
+            Some(NotificationGroup::CaptureSwitched),
             NotificationKind::Info,
             &format!("Now capturing {name}"),
             text,
+        );
+    }
+
+    /// The game is captured in another way; nobody asked for it.
+    fn notify_switched(&self, way: &str) {
+        tray::notify_about(
+            Some(NotificationGroup::CaptureSwitched),
+            NotificationKind::Info,
+            "Capture switched",
+            &format!("{} is now captured through {way}.", self.shared.executable),
         );
     }
 
@@ -809,6 +888,16 @@ impl<'a> Stage<'a> {
         pending.input = None;
         if let Some(why) = pending.lost_hook {
             self.fallback_failed(&why, &error);
+            return Ok(());
+        }
+        if pending.late {
+            if self.hook_may_come() {
+                self.try_late_hook();
+            } else {
+                self.late = None;
+                self.shared
+                    .report(format!("game hook unavailable ({error}); using WGC"));
+            }
             return Ok(());
         }
         let next = match pending.side {
@@ -950,7 +1039,7 @@ impl<'a> Stage<'a> {
                 switch.switching = self
                     .pending
                     .as_ref()
-                    .is_some_and(|pending| pending.lost_hook.is_none());
+                    .is_some_and(|pending| pending.lost_hook.is_none() && !pending.late);
             }
         }
     }

@@ -36,6 +36,7 @@ pub fn run(output: &Path, target_flags: &[String]) -> Result<String, String> {
 
 /// Attach to an already running process (e.g. a game) for `seconds` or until it exits.
 pub fn attach(output: &Path, pid: u32, seconds: u64) -> Result<String, String> {
+    crate::hook_policy::may_hook(pid, &crate::profiles::process_name(pid)?, false)?;
     consume(
         output,
         pid,

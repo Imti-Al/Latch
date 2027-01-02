@@ -4,8 +4,8 @@ use std::os::windows::io::FromRawHandle;
 
 use latch_shared::{
     AudioDeviceInfo, ControlCommand, ControlRequest, ControlResponse, EngineConfig, EngineStatus,
-    GameCapture, MAX_CONTROL_MESSAGE_BYTES, MicrophoneMode, NotificationGroup, NotificationKind,
-    parse_held_key, parse_hotkey,
+    FpsAccess, GameCapture, MAX_CONTROL_MESSAGE_BYTES, MicrophoneMode, MonitorView,
+    NotificationGroup, NotificationKind, parse_held_key, parse_hotkey,
 };
 use windows::Win32::Foundation::{
     ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LPARAM, WPARAM,
@@ -32,6 +32,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::monitor::access::FpsAccessControl;
 use crate::output::{available_output_path, available_screenshot_path, local_timestamp};
 use crate::profiles::{
     current_game_name, initialize as initialize_profiles, start_hook as start_profile_hook,
@@ -60,6 +61,7 @@ pub struct ControlState {
     autostart: bool,
     /// `EngineStatus::last_saved`; a screenshot is saved on a thread of its own.
     last_saved: Arc<Mutex<Option<PathBuf>>>,
+    fps_access: Option<FpsAccessControl>,
 }
 
 impl ControlState {
@@ -68,6 +70,9 @@ impl ControlState {
         state.config = config;
         state.hotkeys = Some(hotkeys);
         state.autostart = settings::autostart_enabled();
+        state.fps_access = FpsAccessControl::new(&settings::data_directory())
+            .inspect_err(|error| eprintln!("FPS access unknown: {error}"))
+            .ok();
         state
     }
 
@@ -221,6 +226,27 @@ impl ControlState {
             },
             ControlCommand::TakeScreenshot => self.take_screenshot(),
             ControlCommand::SwitchSource { second } => self.switch_source(second),
+            ControlCommand::NextMonitorView => {
+                let mut config = self.config.clone();
+                config.monitor.view = config.monitor.view.next();
+                let view = config.monitor.view;
+                self.set_config(config).map(|_| {
+                    // Over a game the change is seen; elsewhere the shortcut would seem to do nothing.
+                    if !crate::monitor::has_game() {
+                        tray::notify_about(
+                            None,
+                            NotificationKind::Info,
+                            "Performance monitor",
+                            match view {
+                                MonitorView::Off => "Off",
+                                MonitorView::Bar => "Bar",
+                                MonitorView::Panel => "Panel",
+                            },
+                        );
+                    }
+                })
+            }
+            ControlCommand::SetFpsAccess { allowed } => self.set_fps_access(allowed),
             ControlCommand::AddMarker { .. } => Err("markers are not implemented".into()),
             ControlCommand::ListCaptureSources
             | ControlCommand::ListAudioDevices
@@ -253,6 +279,72 @@ impl ControlState {
         }
     }
 
+    /// The user took back the use of the hook in a game with anti-cheat: goes on with Windows' capture.
+    fn end_withdrawn_hook(&mut self) {
+        let Some(session) = self.session.take_if(|session| {
+            let shared = &session.shared;
+            shared
+                .despite_anti_cheat
+                .load(std::sync::atomic::Ordering::Relaxed)
+                && !self.config.hooks_despite_anti_cheat(&shared.executable)
+        }) else {
+            return;
+        };
+        let (pid, recording) = (session.shared.pid, session.shared.recording());
+        match session.stop() {
+            Ok(Some(path)) => self.file_saved(path),
+            Ok(None) => {}
+            Err(error) => self.last_error = Some(error),
+        }
+        let result = self.start_capture(Some(pid), None).and_then(|()| {
+            if !recording {
+                return Ok(());
+            }
+            let command = ControlCommand::StartRecording {
+                include_replay: false,
+            };
+            let (response, _) = self.handle(ControlRequest::new(0, command));
+            response.error.map_or(Ok(()), Err)
+        });
+        match result {
+            Ok(()) => tray::notify_about(
+                Some(NotificationGroup::CaptureSwitched),
+                NotificationKind::Info,
+                "Capture goes on without the game hook",
+                "The replay starts anew.",
+            ),
+            Err(error) => {
+                tray::notify(NotificationKind::Error, "Capture ended", &error);
+                self.last_error = Some(error);
+            }
+        }
+    }
+
+    fn set_fps_access(&self, allowed: bool) -> Result<(), String> {
+        const TITLE: &str = "FPS without the game hook";
+        let access = self
+            .fps_access
+            .as_ref()
+            .ok_or("Windows did not say which user this is")?;
+        access
+            .set(allowed, |result| {
+                let text = match result {
+                    Ok(FpsAccess::Allowed) => "Allowed",
+                    Ok(FpsAccess::SignInAgain) => {
+                        "Allowed. Sign out of Windows and in again to use it."
+                    }
+                    Ok(FpsAccess::NotAllowed) => "No longer allowed",
+                    Err(error) => {
+                        tray::notify(NotificationKind::Error, TITLE, &error.to_string());
+                        return;
+                    }
+                };
+                tray::notify_about(None, NotificationKind::Info, TITLE, text);
+                crate::monitor::refresh();
+            })
+            .map_err(|error| error.to_string())
+    }
+
     fn set_config(&mut self, config: EngineConfig) -> Result<Vec<String>, String> {
         config.validate()?;
         settings::save(&config)?;
@@ -263,6 +355,7 @@ impl ControlState {
         self.config = config;
         crate::meters::configure(&self.config.audio);
         crate::auto_capture::configure(&self.config);
+        crate::monitor::configure(&self.config);
         if let Some(session) = &self.session {
             self.apply_switch_rules(session);
             let shared = &session.shared;
@@ -296,6 +389,7 @@ impl ControlState {
                 }
             }
         }
+        self.end_withdrawn_hook();
         Ok(restart)
     }
 
@@ -435,6 +529,12 @@ impl ControlState {
             capture_target: self.config.capture_target.clone(),
             autostart: self.autostart,
             last_error: self.last_error.clone(),
+            monitor_view: Some(self.config.monitor.view),
+            fps_access: self
+                .fps_access
+                .as_ref()
+                .map_or_else(Default::default, FpsAccessControl::state),
+            protected_programs: crate::hook_policy::protected_programs(),
             last_saved: self
                 .last_saved
                 .lock()
@@ -642,6 +742,7 @@ fn hotkey_action(id: usize) {
         1 => ControlRequest::new(101, ControlCommand::SaveReplay),
         2 | 3 | 7 => ControlRequest::new(102, ControlCommand::QueryStatus),
         5 => ControlRequest::new(105, ControlCommand::TakeScreenshot),
+        8 => ControlRequest::new(108, ControlCommand::NextMonitorView),
         _ => return,
     };
     let status = match request_checked(&request) {
@@ -708,6 +809,9 @@ fn register_hotkeys(
     }
     if !keys.switch_source.is_empty() {
         hotkeys.push((7, &keys.switch_source));
+    }
+    if !keys.toggle_monitor.is_empty() {
+        hotkeys.push((8, &keys.toggle_monitor));
     }
     for (id, text) in hotkeys {
         // Another program may own a combination (overlays often do). Losing one hotkey must
@@ -804,6 +908,8 @@ pub fn serve() -> Result<(), String> {
     let mut state = ControlState::new(config, hotkeys);
     crate::events::start();
     crate::auto_capture::configure(&state.config);
+    crate::monitor::configure(&state.config);
+    let mut monitor_started = false;
     let status = state.status();
     tray::publish(&status);
     crate::events::publish_status(&status);
@@ -824,6 +930,11 @@ pub fn serve() -> Result<(), String> {
             return Err(windows::core::Error::from_thread().to_string());
         }
         let mut file = unsafe { File::from_raw_handle(handle.0) };
+        // Not before the pipe shows that no other engine runs.
+        if !monitor_started {
+            monitor_started = true;
+            crate::monitor::start();
+        }
         // Nothing a client does may end the engine: it owns the replay buffer and recordings.
         match unsafe { ConnectNamedPipe(handle, None) } {
             Ok(()) => {}
@@ -842,6 +953,7 @@ pub fn serve() -> Result<(), String> {
         }
         let _ = unsafe { DisconnectNamedPipe(handle) };
         if served == Ok(true) {
+            crate::monitor::stop();
             return Ok(());
         }
     }
@@ -957,6 +1069,7 @@ pub fn session_options(
         }
         _ => backend.unwrap_or(Backend::Auto),
     };
+    let hook_despite_anti_cheat = config.hooks_despite_anti_cheat(&executable);
     let config = settings_for(config, pid, &executable);
     Ok(SessionOptions {
         pid,
@@ -964,6 +1077,7 @@ pub fn session_options(
         window,
         talk: talk_rule(&config),
         backend,
+        hook_despite_anti_cheat,
         codec: config.video_codec,
         hdr: config.hdr_recording,
         bitrate: config.bitrate_mbps * 1_000_000,
@@ -988,6 +1102,13 @@ fn serve_client(file: &mut File, state: &mut ControlState) -> Result<bool, Strin
         tray::publish(status);
         crate::events::publish_status(status);
     }
+    crate::monitor::capture(
+        state
+            .session
+            .as_ref()
+            .map(|session| Arc::downgrade(&session.shared)),
+        state.recording_since,
+    );
     serde_json::to_writer(&mut *file, &response).map_err(|error| error.to_string())?;
     file.write_all(b"\n").map_err(|error| error.to_string())?;
     file.flush().map_err(|error| error.to_string())?;

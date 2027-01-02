@@ -1,6 +1,7 @@
 //! Native Direct3D 12 capture through D3D11On12.
 //!
-//! A DIRECT-queue `ExecuteCommandLists` detour remembers the last submitting queue. The DXGI
+//! A DIRECT-queue `ExecuteCommandLists` detour remembers the submitting queues, the swapchain tells
+//! which of them presents it. The DXGI
 //! Present path wraps the current back buffer on an 11On12 device made with that queue, then uses
 //! the same keyed-mutex slots and publication order as the D3D11 producer. Wrapped back buffers
 //! are cached by index and released before either ResizeBuffers entry point.
@@ -23,27 +24,33 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use std::ffi::c_void;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use minhook::MinHook;
-use windows::Win32::Foundation::{E_FAIL, E_NOINTERFACE, HANDLE, HINSTANCE, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, E_FAIL, E_NOINTERFACE, HANDLE, HINSTANCE, HWND, WAIT_OBJECT_0,
+};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Resource};
 use windows::Win32::Graphics::Direct3D11on12::{D3D11_RESOURCE_FLAGS, ID3D11On12Device};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_QUEUE_DESC, D3D12_COMMAND_QUEUE_FLAG_NONE,
-    D3D12_RESOURCE_STATE_PRESENT, ID3D12CommandQueue, ID3D12Device, ID3D12Resource,
+    D3D12_FENCE_FLAG_NONE, D3D12_RESOURCE_STATE_PRESENT, ID3D12CommandQueue, ID3D12Device,
+    ID3D12Fence, ID3D12Resource,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_SWAP_CHAIN_DESC1,
-    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGISwapChain,
-    IDXGISwapChain3,
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_ERROR_DEVICE_HUNG,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DRIVER_INTERNAL_ERROR,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIFactory4, IDXGISwapChain, IDXGISwapChain3,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForSingleObject};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW,
     WS_OVERLAPPEDWINDOW,
@@ -96,10 +103,34 @@ static ORIGINAL_RESIZE1: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut()
 struct LastQueue {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
+    /// Tells `watch` of the device's loss. It refers to the device, so it lives no longer than this.
+    watched: Option<ID3D12Fence>,
 }
 
-// shortcut: one last DIRECT queue, matched by device; add per-device history if multi-queue games need it.
 static LAST_QUEUE: Mutex<Option<LastQueue>> = Mutex::new(None);
+
+/// Wakes `watch`: there is another device, or the watched one is lost.
+static DEVICE_EVENT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Addresses of the DIRECT queues that have run commands. Only to compare: they may be gone.
+static SEEN: [AtomicUsize; 16] = [const { AtomicUsize::new(0) }; 16];
+/// How many were ever added; beyond the room the oldest go.
+static SEEN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// A swapchain for whose buffers `ResizeBuffers1` named other queues than the one it was made with,
+/// and that one.
+static OTHER_QUEUES: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+/// Where DXGI's swapchain object keeps the queue it was made with, found in two throwaway ones.
+struct QueuePlace {
+    /// Of the class it is true for.
+    vtable: usize,
+    offset: usize,
+}
+
+static QUEUE_PLACE: OnceLock<QueuePlace> = OnceLock::new();
+/// How much of the object is searched.
+const SWAPCHAIN_BYTES: usize = 1024;
 static HOOK: Mutex<Hook> = Mutex::new(Hook { capture: None });
 
 struct Hook {
@@ -145,7 +176,50 @@ pub(crate) unsafe fn install() -> Result<(), String> {
     MinHook::create_hook(resize1, resize_buffers1_detour as *mut c_void)
         .map(|original| ORIGINAL_RESIZE1.store(original, Ordering::Release))
         .map_err(|error| format!("ResizeBuffers1 hook: {error:?}"))?;
+    start_watch();
     Ok(())
+}
+
+/// Without it a lost device is only noticed when the game presents or resizes.
+unsafe fn start_watch() {
+    let Ok(event) = CreateEventW(None, false, false, None) else {
+        return;
+    };
+    let raw = event.0 as usize;
+    let started = std::thread::Builder::new()
+        .name("latch-device".into())
+        .spawn(move || watch(HANDLE(raw as *mut c_void)))
+        .is_ok();
+    if started {
+        DEVICE_EVENT.store(event.0, Ordering::Release);
+    } else {
+        let _ = CloseHandle(event);
+    }
+}
+
+/// Sleeps until the game uses another device or loses the one it has: all fences of a lost device go
+/// to `UINT64_MAX`.
+unsafe fn watch(event: HANDLE) {
+    while WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0 {
+        let lost = LAST_QUEUE.lock().is_ok_and(|mut last| {
+            let Some(last) = last.as_mut() else {
+                return false;
+            };
+            if last.watched.is_none() {
+                last.watched = last
+                    .device
+                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                    .ok()
+                    .filter(|fence: &ID3D12Fence| {
+                        fence.SetEventOnCompletion(u64::MAX, event).is_ok()
+                    });
+            }
+            last.device.GetDeviceRemovedReason().is_err()
+        });
+        if lost {
+            device_lost();
+        }
+    }
 }
 
 /// hudhook's throwaway D3D12 swapchain pattern: no game objects are retained during discovery.
@@ -221,6 +295,10 @@ unsafe fn d3d12_entry_points() -> Result<(*mut c_void, *mut c_void, *mut c_void)
             .and_then(|swapchain| swapchain.cast())
             .map_err(|error| error.to_string())?;
         let base: IDXGISwapChain = swapchain.cast().map_err(|error| error.to_string())?;
+        // Optional: without it a game with several queues gets no picture.
+        if let Ok(place) = queue_place(&factory, &device, &base, &queue) {
+            let _ = QUEUE_PLACE.set(place);
+        }
         Ok((
             Interface::vtable(&queue).ExecuteCommandLists as *mut c_void,
             Interface::vtable(&base).ResizeBuffers as *mut c_void,
@@ -229,6 +307,55 @@ unsafe fn d3d12_entry_points() -> Result<(*mut c_void, *mut c_void, *mut c_void)
     })();
     let _ = DestroyWindow(window);
     result
+}
+
+/// Compares with a second swapchain on another queue, so that no chance match counts.
+unsafe fn queue_place(
+    factory: &IDXGIFactory4,
+    device: &ID3D12Device,
+    swapchain: &IDXGISwapChain,
+    queue: &ID3D12CommandQueue,
+) -> windows::core::Result<QueuePlace> {
+    let other_queue: ID3D12CommandQueue = device.CreateCommandQueue(&queue.GetDesc())?;
+    // Needs no window.
+    let other: IDXGISwapChain = factory
+        .CreateSwapChainForComposition(
+            &other_queue,
+            &DXGI_SWAP_CHAIN_DESC1 {
+                Width: 64,
+                Height: 64,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                BufferCount: 2,
+                SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                ..Default::default()
+            },
+            None,
+        )?
+        .cast()?;
+    let words = [swapchain, &other].map(|swapchain| swapchain.as_raw().cast::<usize>());
+    let queues = [queue, &other_queue].map(|queue| queue.as_raw() as usize);
+    let vtable = words[0].read();
+    let bytes = words.map(|words| readable(words.cast())).into_iter().min();
+    let count = bytes.unwrap_or(0).min(SWAPCHAIN_BYTES) / size_of::<usize>();
+    (1..count)
+        .find(|&offset| words.map(|words| words.add(offset).read()) == queues)
+        .filter(|_| words[1].read() == vtable)
+        .map(|offset| QueuePlace { vtable, offset })
+        .ok_or_else(|| E_FAIL.into())
+}
+
+/// Bytes from here to the end of the memory region.
+unsafe fn readable(place: *const c_void) -> usize {
+    let mut region = MEMORY_BASIC_INFORMATION::default();
+    if VirtualQuery(Some(place), &mut region, size_of_val(&region)) == 0 {
+        return 0;
+    }
+    region.BaseAddress as usize + region.RegionSize - place as usize
 }
 
 unsafe extern "system" fn dummy_window_proc(
@@ -247,23 +374,40 @@ unsafe extern "system" fn execute_command_lists_detour(
 ) {
     if let Some(queue) = ID3D12CommandQueue::from_raw_borrowed(&this)
         && queue.GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT
-        && let Ok(mut last) = LAST_QUEUE.try_lock()
-        && !last
-            .as_ref()
-            .is_some_and(|last| last.queue.as_raw() == this)
     {
-        let mut device = None;
-        if queue.GetDevice(&mut device).is_ok()
-            && let Some(device) = device
-        {
-            *last = Some(LastQueue {
-                device,
-                queue: queue.clone(),
-            });
+        if !seen(this as usize) {
+            let next = SEEN_COUNT.fetch_add(1, Ordering::Relaxed);
+            SEEN[next % SEEN.len()].store(this as usize, Ordering::Release);
         }
+        remember(queue);
     }
     let original = ORIGINAL_EXECUTE.load(Ordering::Acquire);
     std::mem::transmute::<*mut c_void, ExecuteCommandListsFn>(original)(this, count, lists);
+}
+
+unsafe fn remember(queue: &ID3D12CommandQueue) {
+    let mut device: Option<ID3D12Device> = None;
+    if let Ok(mut last) = LAST_QUEUE.try_lock()
+        && !last
+            .as_ref()
+            .is_some_and(|last| last.queue.as_raw() == queue.as_raw())
+        && queue.GetDevice(&mut device).is_ok()
+        // See `device_lost`.
+        && let Some(device) = device.filter(|device| device.GetDeviceRemovedReason().is_ok())
+    {
+        let same = last
+            .take()
+            .filter(|last| last.device.as_raw() == device.as_raw());
+        let event = DEVICE_EVENT.load(Ordering::Acquire);
+        if same.is_none() && !event.is_null() {
+            let _ = SetEvent(HANDLE(event));
+        }
+        *last = Some(LastQueue {
+            device,
+            queue: queue.clone(),
+            watched: same.and_then(|last| last.watched),
+        });
+    }
 }
 
 unsafe extern "system" fn resize_buffers_detour(
@@ -276,9 +420,11 @@ unsafe extern "system" fn resize_buffers_detour(
 ) -> HRESULT {
     before_resize(this);
     let original = ORIGINAL_RESIZE.load(Ordering::Acquire);
-    std::mem::transmute::<*mut c_void, ResizeBuffersFn>(original)(
+    let result = std::mem::transmute::<*mut c_void, ResizeBuffersFn>(original)(
         this, count, width, height, format, flags,
-    )
+    );
+    after_call(result);
+    result
 }
 
 unsafe extern "system" fn resize_buffers1_detour(
@@ -293,12 +439,105 @@ unsafe extern "system" fn resize_buffers1_detour(
 ) -> HRESULT {
     before_resize(this);
     let original = ORIGINAL_RESIZE1.load(Ordering::Acquire);
-    std::mem::transmute::<*mut c_void, ResizeBuffers1Fn>(original)(
+    let result = std::mem::transmute::<*mut c_void, ResizeBuffers1Fn>(original)(
         this, count, width, height, format, flags, node_masks, queues,
-    )
+    );
+    if result.is_ok() && !queues.is_null() {
+        note_queues(this, queues);
+    }
+    after_call(result);
+    result
+}
+
+unsafe fn note_queues(this: *mut c_void, queues: *const *mut c_void) {
+    let Some(swapchain) = IDXGISwapChain::from_raw_borrowed(&this) else {
+        return;
+    };
+    let (Some(made_with), Ok(description)) = (stored_queue(swapchain), swapchain.GetDesc()) else {
+        return;
+    };
+    let named = std::slice::from_raw_parts(queues, description.BufferCount as usize);
+    let same = named.iter().all(|queue| *queue as usize == made_with);
+    if let Ok(mut other) = OTHER_QUEUES.lock() {
+        *other = (!same).then_some((this as usize, made_with));
+    }
+}
+
+fn seen(queue: usize) -> bool {
+    SEEN.iter()
+        .any(|entry| entry.load(Ordering::Acquire) == queue)
+}
+
+/// Address of the queue the swapchain was made with; `None`: its place is not known.
+unsafe fn stored_queue(swapchain: &IDXGISwapChain) -> Option<usize> {
+    let words = swapchain.as_raw().cast::<usize>();
+    let place = QUEUE_PLACE.get()?;
+    (words.read() == place.vtable).then(|| words.add(place.offset).read())
+}
+
+unsafe fn queue_at(address: usize) -> Option<ID3D12CommandQueue> {
+    // A swapchain keeps the queue it was made with alive.
+    seen(address)
+        .then(|| ID3D12CommandQueue::from_raw_borrowed(&(address as *mut c_void)).cloned())
+        .flatten()
+}
+
+/// The queue to draw on, or `None` if it is not certain: commands for the swapchain's buffers on
+/// another one cost the game its device. Never waits.
+pub(crate) unsafe fn draw_queue(
+    swapchain: &IDXGISwapChain,
+    device: &ID3D12Device,
+) -> Option<ID3D12CommandQueue> {
+    let Some(queue) = stored_queue(swapchain) else {
+        let only = SEEN_COUNT.load(Ordering::Relaxed) == 1;
+        return last_queue(device).filter(|_| only);
+    };
+    // Only `ResizeBuffers1` locks it otherwise.
+    let other = OTHER_QUEUES.try_lock().ok()?;
+    if *other == Some((swapchain.as_raw() as usize, queue)) {
+        return None;
+    }
+    queue_at(queue)
+}
+
+/// The queue that last ran commands of this device. Never waits.
+fn last_queue(device: &ID3D12Device) -> Option<ID3D12CommandQueue> {
+    let last = LAST_QUEUE.try_lock().ok()?;
+    let last = last
+        .as_ref()
+        .filter(|last| last.device.as_raw() == device.as_raw())?;
+    Some(last.queue.clone())
+}
+
+/// After a call that tells of a lost device.
+pub(crate) fn after_call(result: HRESULT) {
+    if matches!(
+        result,
+        DXGI_ERROR_DEVICE_REMOVED
+            | DXGI_ERROR_DEVICE_RESET
+            | DXGI_ERROR_DEVICE_HUNG
+            | DXGI_ERROR_DRIVER_INTERNAL_ERROR
+    ) {
+        device_lost();
+    }
+}
+
+/// There is one D3D12 device for each adapter: while something refers to the lost one, the game
+/// cannot create another. This may wait for the hook's thread, which calls it too, as soon as the
+/// device is lost (`watch`): the game may create the new one without another present or resize.
+/// A present that had begun before the loss ends first; later ones take no new references.
+/// shortcut: that takes about 0.1 s, most of it the end of the device itself; a game that creates the
+/// new one sooner and does not try again fails. Let go in a detour of `D3D12CreateDevice` if one does.
+pub(crate) fn device_lost() {
+    crate::monitor::device_lost();
+    reset();
+    if let Ok(mut last) = LAST_QUEUE.lock() {
+        *last = None;
+    }
 }
 
 fn before_resize(_this: *mut c_void) {
+    crate::monitor::before_resize();
     // QI can give ResizeBuffers and Present different interface pointers. There is only one cached
     // generation, so dropping it for any resize is safe and guarantees its wrapped refs are gone.
     if let Ok(mut hook) = HOOK.lock() {
@@ -379,17 +618,12 @@ unsafe fn capture_locked(
     if index >= swap_description.BufferCount {
         return Err(0xE000_0005); // A concurrent resize will rebuild on the next Present.
     }
-    let queue = {
-        let Ok(last) = LAST_QUEUE.try_lock() else {
-            return Ok(());
-        };
-        let Some(last) = last.as_ref() else {
-            return Ok(());
-        };
-        if last.device.as_raw() != device.as_raw() {
-            return Ok(());
-        }
-        last.queue.clone()
+    let queue = match stored_queue(base) {
+        Some(queue) => queue_at(queue),
+        None => last_queue(&device),
+    };
+    let Some(queue) = queue else {
+        return Ok(());
     };
     let current = hook.capture.as_ref().is_some_and(|capture| {
         capture.swapchain == this as usize
@@ -582,10 +816,14 @@ unsafe fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device5};
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R16G16B16A16_FLOAT,
         DXGI_FORMAT_R32G32B32A32_FLOAT,
     };
+
+    /// Tests share the one device of the adapter, and one of them loses it.
+    static DEVICE: Mutex<()> = Mutex::new(());
 
     #[test]
     fn d3d12_uses_the_d3d11_format_mapping() {
@@ -598,5 +836,59 @@ mod tests {
             Some(DXGI_FORMAT_R16G16B16A16_FLOAT)
         );
         assert_eq!(shareable_format(DXGI_FORMAT_R32G32B32A32_FLOAT), None);
+    }
+
+    /// As a game that notices the loss itself: no present and no resize in between.
+    #[test]
+    #[ignore = "needs a Direct3D 12 GPU"]
+    fn a_lost_device_is_let_go_at_once() {
+        unsafe fn create() -> windows::core::Result<ID3D12Device> {
+            let mut device = None;
+            D3D12CreateDevice(None::<&IUnknown>, D3D_FEATURE_LEVEL_11_0, &mut device)?;
+            device.ok_or_else(|| E_FAIL.into())
+        }
+        unsafe fn wait_for(what: &str, done: impl Fn() -> bool) {
+            let start = std::time::Instant::now();
+            while !done() {
+                assert!(start.elapsed().as_secs() < 5, "{what}");
+                std::thread::yield_now();
+            }
+            println!("{what}: {:?}", start.elapsed());
+        }
+        let _one = DEVICE.lock();
+        unsafe {
+            start_watch();
+            for _ in 0..3 {
+                let device = create().unwrap();
+                let queue = D3D12_COMMAND_QUEUE_DESC::default();
+                let queues: [ID3D12CommandQueue; 2] =
+                    [(); 2].map(|()| device.CreateCommandQueue(&queue).unwrap());
+                let fence = || {
+                    let last = LAST_QUEUE.lock().unwrap();
+                    last.as_ref()?.watched.as_ref().map(|fence| fence.as_raw())
+                };
+                remember(&queues[0]);
+                wait_for("watched", || fence().is_some());
+                // Another queue of the same device keeps it.
+                let before = fence();
+                remember(&queues[1]);
+                assert_eq!(fence(), before);
+                device.cast::<ID3D12Device5>().unwrap().RemoveDevice();
+                drop((queues, device));
+                let gone = || LAST_QUEUE.lock().unwrap().is_none();
+                wait_for("let go", gone);
+                create().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a Direct3D 12 GPU"]
+    fn the_place_of_the_queue_is_found() {
+        let _one = DEVICE.lock();
+        unsafe { d3d12_entry_points().unwrap() };
+        let place = QUEUE_PLACE.get().expect("both swapchains agree");
+        println!("byte {}", place.offset * size_of::<usize>());
+        assert!(place.offset * size_of::<usize>() < SWAPCHAIN_BYTES / 2);
     }
 }

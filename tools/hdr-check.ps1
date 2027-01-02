@@ -16,7 +16,7 @@ $oldAppData = $env:APPDATA; $oldTestHdr = $env:LATCH_TEST_HDR
 $env:APPDATA = "$work\appdata"; $env:LATCH_TEST_HDR = $null
 function set-config([hashtable]$more = @{}) {
 @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; overlay_notifications = $false; audio = @{ system = $false; microphone = $false }
-   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'
+   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19'
                 toggle_sidebar = 'Ctrl+Shift+F16'; screenshot = 'Ctrl+Shift+F17' } } + $more |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 }

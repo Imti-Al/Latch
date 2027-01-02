@@ -25,6 +25,7 @@ When there's a new version, Latch tells you in the app and can install it for yo
 - **Sharing:** drag clips into any chat, copy and paste them, or send them to a Discord channel through a webhook.
 - **Source switch:** go from the game to your display or another window and back, in the same recording.
 - **Per-game settings, automatic capture and screenshots.**
+- **Performance monitor:** FPS, 1% lows, CPU, GPU, memory and DLSS details over your game, as a bar or a panel. Off by default.
 - **Tray popup, in-game sidebar and notifications**, all optional.
 
 No account and no telemetry. Clips are only sent anywhere when you share them.
@@ -70,6 +71,7 @@ settings. Closing the app doesn't stop capturing. To stop everything, choose **E
 | Alt+F10 | Save the replay |
 | Alt+F9 | Start or stop recording |
 | Alt+F1 | Screenshot |
+| Alt+R | Performance monitor: bar, panel or off |
 | Alt+Z | Sidebar over the game, once turned on in the settings |
 
 These are ShadowPlay's keys, so they clash if the NVIDIA overlay is on. Latch tells you which ones are taken, and
@@ -83,6 +85,9 @@ Files go to `Videos\Latch`.
 For most games Latch loads a small DLL into the game to copy frames, like OBS's game capture. It checks for known anti-cheat
 software first, and uses Windows' own screen capture for those games instead. That check can't know every game, so if you're
 unsure about one, set the capture source to **Display**, which never touches the game.
+
+The advanced settings have an option to use the game hook despite anti-cheat. It's off by default, has to be turned on for each game
+as well, and is at your own risk: it can get you banned.
 
 ## Building
 

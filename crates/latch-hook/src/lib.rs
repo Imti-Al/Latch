@@ -67,9 +67,18 @@ impl SharedSlotDescriptor {
 
 mod d3d11_hook;
 mod d3d12_hook;
+mod dlss;
+mod frames;
 mod gl_hook;
+pub mod monitor;
 mod producer;
 pub use d3d11_hook::*;
+pub use dlss::dlss_poll;
+pub use frames::*;
+pub use monitor::{
+    MONITOR_PICTURES, MONITOR_PIXEL_BYTES, MONITOR_VERSION, MonitorHeader, MonitorPicture,
+    monitor_event_name, monitor_name,
+};
 pub use producer::*;
 
 #[cfg(windows)]

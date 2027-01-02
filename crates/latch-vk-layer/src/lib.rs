@@ -3,6 +3,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 mod capture;
+mod monitor;
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
@@ -52,19 +53,21 @@ impl SwapchainFunctions {
 }
 
 struct DeviceData {
+    instance: ash::Instance,
     dispatch: ash::Device,
     next_gdpa: vk::PFN_vkGetDeviceProcAddr,
     swapchain: SwapchainFunctions,
     physical: vk::PhysicalDevice,
     surface_capabilities: Option<vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR>,
+    set_loader_data: Option<capture::SetDeviceLoaderData>,
     capture: Mutex<capture::CaptureState>,
     queue_families: Vec<vk::QueueFamilyProperties>,
     default_queue_family: u32,
 }
 
 impl DeviceData {
-    /// Whether the images of such a swapchain may be copied before they are presented.
-    unsafe fn can_copy(&self, info: &vk::SwapchainCreateInfoKHR<'_>) -> bool {
+    /// What the images of such a swapchain may be used for before they are presented.
+    unsafe fn usable(&self, info: &vk::SwapchainCreateInfoKHR<'_>) -> vk::ImageUsageFlags {
         if info.flags.contains(vk::SwapchainCreateFlagsKHR::PROTECTED)
             || matches!(
                 info.present_mode,
@@ -72,16 +75,26 @@ impl DeviceData {
                     | vk::PresentModeKHR::SHARED_CONTINUOUS_REFRESH
             )
         {
-            return false;
+            return vk::ImageUsageFlags::empty();
         }
         let Some(query) = self.surface_capabilities else {
-            return false;
+            return vk::ImageUsageFlags::empty();
         };
         let mut capabilities = vk::SurfaceCapabilitiesKHR::default();
-        query(self.physical, info.surface, &mut capabilities) == vk::Result::SUCCESS
-            && capabilities
-                .supported_usage_flags
-                .contains(vk::ImageUsageFlags::TRANSFER_SRC)
+        if query(self.physical, info.surface, &mut capabilities) != vk::Result::SUCCESS {
+            return vk::ImageUsageFlags::empty();
+        }
+        let mut usable = capabilities.supported_usage_flags;
+        let format = self
+            .instance
+            .get_physical_device_format_properties(self.physical, info.image_format);
+        if !format
+            .optimal_tiling_features
+            .contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND)
+        {
+            usable &= !vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        usable
     }
 }
 
@@ -98,6 +111,9 @@ static PHYSICAL_DEVICES: LazyLock<Mutex<HashMap<u64, Arc<InstanceData>>>> =
 static DEVICES: LazyLock<Mutex<HashMap<u64, Arc<DeviceData>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static DEVICE_DISPATCH: LazyLock<Mutex<HashMap<u64, Arc<DeviceData>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// In processes that may be captured, for the monitor.
+static SWAPCHAINS: LazyLock<Mutex<HashMap<u64, Arc<monitor::Swapchain>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static QUEUES: LazyLock<Mutex<HashMap<u64, QueueData>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -610,7 +626,9 @@ unsafe extern "system" fn vk_create_device(
     if debug {
         eprintln!("latch-vk-layer: before capture state");
     }
+    let set_loader_data = device_link(info, 1).and_then(|entry| entry.u.set_loader_data);
     let data = Arc::new(DeviceData {
+        instance: instance.dispatch.clone(),
         dispatch: dispatch.clone(),
         next_gdpa,
         swapchain,
@@ -619,13 +637,14 @@ unsafe extern "system" fn vk_create_device(
             instance.dispatch.handle(),
             c"vkGetPhysicalDeviceSurfaceCapabilitiesKHR".as_ptr(),
         )),
+        set_loader_data,
         capture: Mutex::new(capture::CaptureState::new(
             instance.dispatch.clone(),
             physical,
             eligible,
             interop,
             next_gdpa,
-            device_link(info, 1).and_then(|entry| entry.u.set_loader_data),
+            set_loader_data,
         )),
         queue_families,
         default_queue_family,
@@ -685,6 +704,7 @@ unsafe extern "system" fn vk_destroy_device(
     lock(&QUEUES).retain(|_, queue| queue.device.dispatch.handle() != device);
     if let Some(data) = data {
         lock(&data.capture).shutdown(&data.dispatch);
+        monitor::device_destroyed(&data.dispatch);
         (data.dispatch.fp_v1_0().destroy_device)(device, allocator);
     }
 }
@@ -764,13 +784,24 @@ unsafe extern "system" fn vk_create_swapchain(
     let Some(create) = data.swapchain.create else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    let allowed = check_policy();
+    let usable = if allowed {
+        data.usable(info)
+    } else {
+        vk::ImageUsageFlags::empty()
+    };
     let mut copyable =
-        lock(&data.capture).capture_capable() && check_policy() && data.can_copy(info);
-    let added = copyable && !info.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        lock(&data.capture).capture_capable() && usable.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+    let mut wanted = usable & vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    if copyable {
+        wanted |= vk::ImageUsageFlags::TRANSFER_SRC;
+    }
+    let mut usage = info.image_usage | wanted;
+    let added = usage != info.image_usage;
     let mut modified = *info;
     // shortcut: imageless framebuffers on swapchain images keep the usage the game declared, which
     // only validation layers object to; patch vkCreateFramebuffer (as OBS does) if a driver does.
-    modified.image_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+    modified.image_usage = usage;
     let mut result = create(
         device,
         if added { &modified } else { info },
@@ -780,12 +811,24 @@ unsafe extern "system" fn vk_create_swapchain(
     if added && result != vk::Result::SUCCESS {
         // Never break the game for the sake of capture. The failed call has retired the old
         // swapchain, which must not be named again.
-        copyable = false;
+        copyable &= info.image_usage.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+        usage = info.image_usage;
         let mut original = *info;
         original.old_swapchain = vk::SwapchainKHR::null();
         result = create(device, &original, allocator, output);
     }
     if result == vk::Result::SUCCESS {
+        if allowed {
+            latch_hook::create_frame_ring();
+            let drawable = usable.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)
+                && usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT);
+            let swapchain = monitor::Swapchain::new(&data, *output, info, drawable);
+            lock(&SWAPCHAINS).insert(output.as_raw(), Arc::new(swapchain));
+            latch_hook::swapchain_gone(info.old_swapchain.as_raw());
+            if drawable {
+                monitor::start();
+            }
+        }
         if let Some(get_images) = data.swapchain.get_images {
             lock(&data.capture).create_swapchain(
                 &data.dispatch,
@@ -808,9 +851,29 @@ unsafe extern "system" fn vk_destroy_swapchain(
     let Some(data) = lock(&DEVICES).get(&device.as_raw()).cloned() else {
         return;
     };
+    let known = lock(&SWAPCHAINS).remove(&swapchain.as_raw());
+    latch_hook::swapchain_gone(swapchain.as_raw());
+    if let Some(known) = &known {
+        known.before_destroy(&data.dispatch);
+    }
     lock(&data.capture).destroy_swapchain(&data.dispatch, swapchain);
     if let Some(destroy) = data.swapchain.destroy {
         destroy(device, swapchain, allocator);
+    }
+    if let Some(known) = known {
+        known.after_destroy(&data.dispatch);
+    }
+}
+
+fn describe(swapchain: vk::SwapchainKHR) -> latch_hook::Presenter {
+    let extent = lock(&SWAPCHAINS)
+        .get(&swapchain.as_raw())
+        .map(|swapchain| swapchain.extent)
+        .unwrap_or_default();
+    latch_hook::Presenter {
+        api: latch_hook::API_VULKAN,
+        width: extent.width,
+        height: extent.height,
     }
 }
 
@@ -822,6 +885,16 @@ unsafe extern "system" fn vk_queue_present(
     let Some(info) = info.as_ref() else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
+    let mut main = None;
+    if latch_hook::wanted_ring().is_some() || latch_hook::monitor::active() {
+        let now = latch_hook::qpc_100ns();
+        let swapchains = slice(info.p_swapchains, info.swapchain_count);
+        for (position, swapchain) in swapchains.iter().enumerate() {
+            if latch_hook::frame_presented(swapchain.as_raw(), now, || describe(*swapchain)) {
+                main = Some(position);
+            }
+        }
+    }
     let queue_data = lock(&QUEUES).get(&queue.as_raw()).map(|queue| QueueData {
         device: queue.device.clone(),
         family: queue.family,
@@ -846,7 +919,14 @@ unsafe extern "system" fn vk_queue_present(
     } else {
         None
     };
-    if let Some(signal) = signal {
+    let captured = signal.as_slice();
+    let waits = if captured.is_empty() {
+        slice(info.p_wait_semaphores, info.wait_semaphore_count)
+    } else {
+        captured
+    };
+    let drawn = monitor::present(&data, queue, queue_data.family, info, main, waits);
+    if let Some(signal) = drawn.or(signal) {
         let signals = [signal];
         let mut modified = *info;
         modified.wait_semaphore_count = 1;

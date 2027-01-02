@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use crate::{
     AudioDeviceInfo, AudioProfile, AudioTracks, CaptureSources, CaptureTarget, ControlCommand,
-    ControlRequest, EngineConfig, EngineEvent, EngineStatus, GameCapture, GameProfile, MeterLevel,
-    MicrophoneMode, MonitorInfo, SecondSource, SidebarMonitor, VideoCodec, parse_held_key,
-    parse_hotkey, program_key, request, subscribe_meters,
+    ControlRequest, EngineConfig, EngineEvent, EngineStatus, GameCapture, GameProfile,
+    MONITOR_BACKGROUND, MONITOR_CONTRAST, MONITOR_TEXT_SIZE, MeterLevel, MicrophoneMode,
+    MonitorDetail, MonitorInfo, MonitorView, ScreenPosition, SecondSource, SidebarMonitor,
+    VideoCodec, parse_held_key, parse_hotkey, program_key, request, subscribe_meters,
 };
 
 pub fn clock(seconds: f64) -> String {
@@ -574,6 +575,115 @@ pub fn set_profile_choice(profile: &mut GameProfile, field: ProfileField, choice
     }
 }
 
+/// Settings of the performance monitor that are a number for the UIs, in the order of `ALL`: the place of
+/// a choice in the list of its type, or the value itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitorSetting {
+    View,
+    Detail,
+    Position,
+    TextSize,
+    Contrast,
+    Background,
+    IndicatorPosition,
+}
+
+impl MonitorSetting {
+    pub const ALL: [Self; 7] = [
+        Self::View,
+        Self::Detail,
+        Self::Position,
+        Self::TextSize,
+        Self::Contrast,
+        Self::Background,
+        Self::IndicatorPosition,
+    ];
+
+    /// A slider sets it, so many values can follow each other.
+    pub fn slides(self) -> bool {
+        matches!(self, Self::TextSize | Self::Contrast | Self::Background)
+    }
+
+    /// The least and the greatest value.
+    pub fn range(self) -> (i32, i32) {
+        let ends =
+            |range: std::ops::RangeInclusive<u32>| (*range.start() as i32, *range.end() as i32);
+        match self {
+            Self::View => (0, MonitorView::ALL.len() as i32 - 1),
+            Self::Detail => (0, MonitorDetail::ALL.len() as i32 - 1),
+            Self::Position | Self::IndicatorPosition => (0, ScreenPosition::ALL.len() as i32 - 1),
+            Self::TextSize => ends(MONITOR_TEXT_SIZE),
+            Self::Contrast => ends(MONITOR_CONTRAST),
+            Self::Background => ends(MONITOR_BACKGROUND),
+        }
+    }
+
+    pub fn get(self, config: &EngineConfig) -> i32 {
+        fn place<T: PartialEq>(all: &[T], value: T) -> i32 {
+            all.iter().position(|one| *one == value).unwrap_or(0) as i32
+        }
+        let monitor = &config.monitor;
+        match self {
+            Self::View => place(&MonitorView::ALL, monitor.view),
+            Self::Detail => place(&MonitorDetail::ALL, monitor.detail),
+            Self::Position => place(&ScreenPosition::ALL, monitor.position),
+            Self::TextSize => monitor.text_size as i32,
+            Self::Contrast => monitor.contrast as i32,
+            Self::Background => monitor.background as i32,
+            Self::IndicatorPosition => {
+                place(&ScreenPosition::ALL, config.status_indicators.position)
+            }
+        }
+    }
+
+    /// A value outside the range becomes the nearest one in it.
+    pub fn set(self, config: &mut EngineConfig, value: i32) {
+        let (least, most) = self.range();
+        let value = value.clamp(least, most);
+        let place = value as usize;
+        let monitor = &mut config.monitor;
+        match self {
+            Self::View => monitor.view = MonitorView::ALL[place],
+            Self::Detail => monitor.detail = MonitorDetail::ALL[place],
+            Self::Position => monitor.position = ScreenPosition::ALL[place],
+            Self::TextSize => monitor.text_size = value as u32,
+            Self::Contrast => monitor.contrast = value as u32,
+            Self::Background => monitor.background = value as u32,
+            Self::IndicatorPosition => {
+                config.status_indicators.position = ScreenPosition::ALL[place];
+            }
+        }
+    }
+}
+
+/// Keeps the view of the performance monitor in a UI's copy of the settings: the shortcut changes it in the
+/// engine, and only the status tells.
+#[derive(Debug, Default)]
+pub struct MonitorViewFollower {
+    told: Option<MonitorView>,
+    /// What `told` was when it was last compared with the settings.
+    followed: Option<MonitorView>,
+}
+
+impl MonitorViewFollower {
+    /// `EngineStatus::monitor_view`, or `None` without an engine.
+    pub fn tell(&mut self, view: Option<MonitorView>) {
+        self.told = view;
+        if view.is_none() {
+            self.followed = None;
+        }
+    }
+
+    /// Returns whether `config` had another view. Only a view that is news counts: after an own change the
+    /// status can still have the one from before. Not to be called while settings are read or stored, whose
+    /// answer would replace `config`, but after that.
+    pub fn follow(&mut self, config: &mut EngineConfig) -> bool {
+        let Some(view) = self.told else { return false };
+        let news = self.followed.replace(view) != Some(view);
+        news && std::mem::replace(&mut config.monitor.view, view) != view
+    }
+}
+
 /// Mbps of the quality presets Performance, Balanced and High.
 pub const QUALITY_PRESETS: [u32; 3] = [20, 30, 50];
 
@@ -675,6 +785,9 @@ pub fn profile_summary(profile: &GameProfile) -> String {
             ProfileField::AudioTracks,
             &["separate tracks", "one mixed track"],
         ),
+        profile
+            .hook_despite_anti_cheat
+            .then(|| "game hook despite anti-cheat".into()),
     ];
     let parts: Vec<String> = parts.into_iter().flatten().collect();
     if parts.is_empty() {
@@ -694,6 +807,8 @@ pub fn overrides_note(config: &EngineConfig, status: &EngineStatus) -> String {
     // Whether it is captured by itself no longer matters.
     let mut profile = profile.clone();
     profile.auto_capture = None;
+    // Without the general permission it does nothing.
+    profile.hook_despite_anti_cheat &= config.allow_hook_with_anti_cheat;
     let own = GameProfile {
         exe: profile.exe.clone(),
         ..Default::default()
@@ -908,6 +1023,84 @@ mod tests {
         );
         status.capturing = false;
         assert_eq!(overrides_note(&config, &status), "");
+    }
+
+    #[test]
+    fn a_profile_with_only_the_hook_permission_is_not_empty() {
+        let mut config = EngineConfig {
+            allow_hook_with_anti_cheat: true,
+            game_profiles: vec![GameProfile {
+                exe: "ironvale.exe".into(),
+                hook_despite_anti_cheat: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let status = EngineStatus {
+            capturing: true,
+            executable: Some("ironvale".into()),
+            ..Default::default()
+        };
+        let note = overrides_note(&config, &status);
+        assert!(note.contains(": game hook despite anti-cheat."), "{note}");
+        config.allow_hook_with_anti_cheat = false;
+        assert_eq!(overrides_note(&config, &status), "");
+    }
+
+    #[test]
+    fn the_view_follows_the_shortcut_but_not_a_late_status() {
+        let mut config = EngineConfig::default();
+        let mut follower = MonitorViewFollower::default();
+        // An older engine tells nothing.
+        config.monitor.view = MonitorView::Bar;
+        follower.tell(None);
+        assert!(!follower.follow(&mut config));
+        assert_eq!(config.monitor.view, MonitorView::Bar);
+        follower.tell(Some(MonitorView::Off));
+        assert!(follower.follow(&mut config));
+        assert_eq!(config.monitor.view, MonitorView::Off);
+        // An own change is stored before the first status that has it.
+        config.monitor.view = MonitorView::Panel;
+        follower.tell(Some(MonitorView::Off));
+        assert!(!follower.follow(&mut config));
+        assert_eq!(config.monitor.view, MonitorView::Panel);
+        follower.tell(Some(MonitorView::Panel));
+        assert!(!follower.follow(&mut config));
+        // Back with the shortcut, also when two views were told before it could be followed.
+        follower.tell(Some(MonitorView::Off));
+        assert!(follower.follow(&mut config));
+        follower.tell(Some(MonitorView::Bar));
+        follower.tell(Some(MonitorView::Panel));
+        assert!(follower.follow(&mut config));
+        assert_eq!(config.monitor.view, MonitorView::Panel);
+        // After a new connection the first status counts again.
+        config.monitor.view = MonitorView::Off;
+        follower.tell(None);
+        follower.tell(Some(MonitorView::Panel));
+        assert!(follower.follow(&mut config));
+    }
+
+    #[test]
+    fn numbers_of_the_monitor_round_trip_and_stay_in_their_range() {
+        let mut config = EngineConfig::default();
+        for setting in MonitorSetting::ALL {
+            let (least, most) = setting.range();
+            for (value, stored) in [
+                (least, least),
+                (most, most),
+                (least - 1, least),
+                (999, most),
+            ] {
+                setting.set(&mut config, value);
+                assert_eq!(setting.get(&config), stored, "{setting:?}");
+                assert!(config.validate().is_ok(), "{setting:?}");
+            }
+        }
+        let monitor = &config.monitor;
+        assert_eq!(monitor.view, MonitorView::Panel);
+        assert_eq!(monitor.detail, MonitorDetail::Full);
+        assert_eq!(monitor.position, ScreenPosition::BottomRight);
+        assert_eq!(monitor.text_size, *MONITOR_TEXT_SIZE.end());
     }
 
     #[test]

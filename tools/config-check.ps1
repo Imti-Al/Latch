@@ -23,7 +23,7 @@ $env:APPDATA = "$work\appdata"
     replay = @{ mode = 'ram'; duration_seconds = 120; memory_bytes = 1073741824 }
     audio = @{ system = $false; microphone = $false; system_device = $null; microphone_device = $null }
     hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'
-                 toggle_replay = 'Ctrl+Shift+F15'; toggle_sidebar = 'Ctrl+Shift+F16' }
+                 toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19'; toggle_sidebar = 'Ctrl+Shift+F16' }
 } | ConvertTo-Json -Depth 8 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 
 Add-Type -Namespace CFG -Name W -MemberDefinition @"

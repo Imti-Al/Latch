@@ -20,7 +20,7 @@ function write-config($auto, $target, $limit, $ignore, $profiles = @(), $system 
        auto_capture = $auto; auto_capture_ignore = @($ignore); capture_target = $target; storage_limit_gb = $limit
        game_profiles = @($profiles)
        audio = @{ system = $system; microphone = $true; microphone_mode = 'push_to_talk'; tracks = $tracks }
-       hotkeys = @{ save_replay = 'Ctrl+Alt+Shift+F13'; toggle_recording = 'Ctrl+Alt+Shift+F14'; toggle_replay = 'Ctrl+Alt+Shift+F15'
+       hotkeys = @{ save_replay = 'Ctrl+Alt+Shift+F13'; toggle_recording = 'Ctrl+Alt+Shift+F14'; toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_monitor = 'Ctrl+Alt+Shift+F19'
                     toggle_sidebar = 'Ctrl+Alt+Shift+F16'; screenshot = 'Ctrl+Alt+Shift+F17'; push_to_talk = 'F24' } } |
         ConvertTo-Json -Depth 5 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 }

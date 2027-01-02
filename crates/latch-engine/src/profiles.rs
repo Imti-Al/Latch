@@ -185,6 +185,7 @@ unsafe extern "system" fn foreground_event(
 ) {
     note_foreground(window);
     crate::auto_capture::foreground_changed();
+    crate::monitor::foreground_changed();
     if let Ok(name) = game_name_for_window(window) {
         *foreground().lock().expect("foreground lock poisoned") = name;
     }

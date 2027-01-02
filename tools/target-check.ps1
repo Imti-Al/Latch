@@ -9,7 +9,7 @@ $work = "$root\artifacts\target"; Remove-Item $work -Recurse -Force -ErrorAction
 New-Item -ItemType Directory -Force "$work\appdata\Latch", "$work\out" | Out-Null
 $env:APPDATA = "$work\appdata"
 @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; audio = @{ system = $false; microphone = $false }
-   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15' } } |
+   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 $fail = 0
 function check($name, $ok, $detail = '') { if ($ok) { "ok    $name" } else { $script:fail++; "FAIL  $name $detail" } }

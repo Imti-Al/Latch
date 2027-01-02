@@ -19,7 +19,7 @@ function start-engine {
     for ($i = 0; $i -lt 40; $i++) { Start-Sleep -Milliseconds 100; if ((send @('--status')).ok) { return } }
 }
 function write-config($microphone) {
-    @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; recording_includes_replay = $true; hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15' }
+    @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; recording_includes_replay = $true; hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19' }
        audio = @{ system = $true; microphone = $microphone } } | ConvertTo-Json -Depth 4 |
         Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 }

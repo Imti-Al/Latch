@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{CaptureTarget, EngineConfig, VideoCodec};
+use crate::{CaptureTarget, EngineConfig, FpsAccess, MonitorView, ProtectedProgram, VideoCodec};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAX_CONTROL_MESSAGE_BYTES: usize = 64 * 1024;
@@ -39,6 +39,13 @@ pub enum ControlCommand {
     /// already shown cancels a change that is still waiting.
     SwitchSource {
         second: bool,
+    },
+    /// The next view of the performance monitor (`MonitorView::next`); saved like `SetConfig`.
+    NextMonitorView,
+    /// Adds the user to the Windows group "Performance Log Users", or removes them if Latch added them. Windows
+    /// asks for administrator approval; answered at once, `EngineStatus::fps_access` shows the result.
+    SetFpsAccess {
+        allowed: bool,
     },
     /// Monitors and windows a target can name; answered in `ControlResponse::sources`.
     ListCaptureSources,
@@ -223,6 +230,14 @@ pub struct EngineStatus {
     /// A change was asked for and the new source has not delivered a picture yet.
     #[serde(default)]
     pub switching_source: bool,
+    /// `EngineConfig::monitor.view`: the shortcut changes it while a UI is open.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor_view: Option<MonitorView>,
+    #[serde(default)]
+    pub fps_access: FpsAccess,
+    /// Programs with anti-cheat seen since the engine started.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protected_programs: Vec<ProtectedProgram>,
 }
 
 impl EngineStatus {

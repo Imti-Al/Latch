@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force "$work\appdata\Latch", "$work\out" | Out-Nul
 $env:APPDATA = "$work\appdata"
 $oldPipe = $env:LATCH_PIPE; $env:LATCH_PIPE = '\\.\pipe\latch-test-overlay'
 @{ output_directory = "$work\out"; auto_capture = $false; notifications = $true; overlay_notifications = $true; audio = @{ system = $false; microphone = $false }
-   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15' } } |
+   hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 Add-Type -Namespace O -Name W -MemberDefinition @"

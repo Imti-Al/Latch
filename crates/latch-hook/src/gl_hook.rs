@@ -23,12 +23,12 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, c_void};
-use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use latch_shared::FramePacer;
 use minhook::MinHook;
-use windows::Win32::Foundation::{E_NOINTERFACE, GetLastError, HANDLE, HMODULE, RECT};
+use windows::Win32::Foundation::{E_NOINTERFACE, GetLastError, HANDLE, HMODULE, HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_11_0,
 };
@@ -46,6 +46,7 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{BOOL, Interface, PCSTR, s, w};
 
 use crate::d3d11_hook::{MAX_SLOT_TIMEOUTS, RETRY_100NS, SESSION, SharedControl, qpc_100ns};
+use crate::monitor::gl::{Gl as GameGl, keeping_errors};
 use crate::{FREE, ProducerSharedTexture, READY, SlotState, WAIT_TIMEOUT_CODE, acquire, release};
 
 const GL_COLOR_BUFFER_BIT: u32 = 0x4000;
@@ -53,8 +54,10 @@ const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_TEXTURE_BINDING_2D: u32 = 0x8069;
 const GL_READ_BUFFER: u32 = 0x0C02;
 const GL_BACK: u32 = 0x0405;
+const GL_DOUBLEBUFFER: u32 = 0x0C32;
 const GL_SCISSOR_TEST: u32 = 0x0C11;
 const GL_FRAMEBUFFER_SRGB: u32 = 0x8DB9;
+const GL_RASTERIZER_DISCARD: u32 = 0x8C89;
 const GL_NEAREST: u32 = 0x2600;
 const GL_SAMPLES: u32 = 0x80A9;
 const GL_RENDERER: u32 = 0x1F01;
@@ -85,6 +88,7 @@ type SwapLayerFn = unsafe extern "system" fn(HDC, u32) -> BOOL;
 type DeleteContextFn = unsafe extern "system" fn(*mut c_void) -> BOOL;
 type WglGetProcFn = unsafe extern "system" fn(*const u8) -> *mut c_void;
 type WglCurrentContextFn = unsafe extern "system" fn() -> *mut c_void;
+type WglCurrentDcFn = unsafe extern "system" fn() -> HDC;
 type CreateDevice11Fn = unsafe extern "system" fn(
     *mut c_void,
     D3D_DRIVER_TYPE,
@@ -103,28 +107,34 @@ static ORIGINAL_GDI_SWAP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut(
 static ORIGINAL_SWAP_LAYER: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static ORIGINAL_DELETE_CONTEXT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
+/// The context of the capture. 0: it was deleted while another thread held `HOOK`.
+static CAPTURED: AtomicUsize = AtomicUsize::new(0);
+
 thread_local! {
     static IN_SWAP: Cell<bool> = const { Cell::new(false) };
 }
 
 /// opengl32.dll entry points that exist without a current context.
-struct Wgl {
+pub(crate) struct Wgl {
     module: usize,
     get_proc: WglGetProcFn,
-    current_context: WglCurrentContextFn,
+    pub current_context: WglCurrentContextFn,
+    pub current_dc: WglCurrentDcFn,
 }
 
 static WGL: OnceLock<Option<Wgl>> = OnceLock::new();
 
-fn wgl() -> Option<&'static Wgl> {
+pub(crate) fn wgl() -> Option<&'static Wgl> {
     WGL.get_or_init(|| unsafe {
         let module = GetModuleHandleW(w!("opengl32.dll")).ok()?;
         let get_proc = GetProcAddress(module, s!("wglGetProcAddress"))?;
         let current_context = GetProcAddress(module, s!("wglGetCurrentContext"))?;
+        let current_dc = GetProcAddress(module, s!("wglGetCurrentDC"))?;
         Some(Wgl {
             module: module.0 as usize,
             get_proc: std::mem::transmute::<_, WglGetProcFn>(get_proc),
             current_context: std::mem::transmute::<_, WglCurrentContextFn>(current_context),
+            current_dc: std::mem::transmute::<_, WglCurrentDcFn>(current_dc),
         })
     })
     .as_ref()
@@ -132,7 +142,7 @@ fn wgl() -> Option<&'static Wgl> {
 
 /// GL 1.1 entry points come from opengl32.dll's exports, everything newer from `wglGetProcAddress`
 /// (which some drivers answer with 1, 2, 3 or -1 for "unsupported").
-unsafe fn find(wgl: &Wgl, name: &CStr, core: bool) -> Option<*mut c_void> {
+pub(crate) unsafe fn find(wgl: &Wgl, name: &CStr, core: bool) -> Option<*mut c_void> {
     if core {
         return GetProcAddress(
             HMODULE(wgl.module as *mut c_void),
@@ -149,14 +159,12 @@ struct Gl {
     get_error: unsafe extern "system" fn() -> u32,
     get_integerv: unsafe extern "system" fn(u32, *mut i32),
     get_string: unsafe extern "system" fn(u32) -> *const u8,
-    gen_textures: unsafe extern "system" fn(i32, *mut u32),
     delete_textures: unsafe extern "system" fn(i32, *const u32),
     bind_texture: unsafe extern "system" fn(u32, u32),
     is_enabled: unsafe extern "system" fn(u32) -> u8,
     enable: unsafe extern "system" fn(u32),
     disable: unsafe extern "system" fn(u32),
     read_buffer: unsafe extern "system" fn(u32),
-    gen_framebuffers: unsafe extern "system" fn(i32, *mut u32),
     delete_framebuffers: unsafe extern "system" fn(i32, *const u32),
     bind_framebuffer: unsafe extern "system" fn(u32, u32),
     framebuffer_texture_2d: unsafe extern "system" fn(u32, u32, u32, u32, i32),
@@ -185,14 +193,12 @@ unsafe fn load(wgl: &Wgl) -> Option<Gl> {
         get_error: entry!(true, "glGetError"),
         get_integerv: entry!(true, "glGetIntegerv"),
         get_string: entry!(true, "glGetString"),
-        gen_textures: entry!(true, "glGenTextures"),
         delete_textures: entry!(true, "glDeleteTextures"),
         bind_texture: entry!(true, "glBindTexture"),
         is_enabled: entry!(true, "glIsEnabled"),
         enable: entry!(true, "glEnable"),
         disable: entry!(true, "glDisable"),
         read_buffer: entry!(true, "glReadBuffer"),
-        gen_framebuffers: entry!(false, "glGenFramebuffers"),
         delete_framebuffers: entry!(false, "glDeleteFramebuffers"),
         bind_framebuffer: entry!(false, "glBindFramebuffer"),
         framebuffer_texture_2d: entry!(false, "glFramebufferTexture2D"),
@@ -227,6 +233,8 @@ struct Capture {
     width: u32,
     height: u32,
     gl: Gl,
+    /// For what the monitor does in the same way.
+    game: GameGl,
     #[allow(dead_code)] // Keeps the device alive for the textures and the interop registration.
     device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
@@ -361,12 +369,34 @@ pub(crate) unsafe fn install() -> Result<(), String> {
 /// Runs the capture (once per swap call chain) and then the real swap.
 unsafe fn swap(hdc: HDC, original: impl FnOnce() -> BOOL) -> BOOL {
     let nested = IN_SWAP.replace(true);
+    let mut covered = false;
     if !nested {
+        let (mut window, mut main) = (HWND::default(), false);
+        if crate::monitor::active() || crate::wanted_ring().is_some() {
+            // By window: some games take a new device context for every frame.
+            window = WindowFromDC(hdc);
+            main = crate::frame_presented(window.0 as u64, qpc_100ns(), || describe(window));
+        }
         on_swap(hdc);
+        // After the capture, which then does not contain the pictures.
+        covered = crate::monitor::gl::on_swap(hdc, window, main);
     }
     let result = original();
+    if covered {
+        crate::monitor::gl::after_swap();
+    }
     IN_SWAP.set(nested);
     result
+}
+
+unsafe fn describe(window: HWND) -> crate::Presenter {
+    let mut rect = RECT::default();
+    let _ = GetClientRect(window, &mut rect);
+    crate::Presenter {
+        api: crate::API_OPENGL,
+        width: rect.right.max(0) as u32,
+        height: rect.bottom.max(0) as u32,
+    }
 }
 
 unsafe extern "system" fn wgl_swap_buffers_detour(hdc: HDC) -> BOOL {
@@ -390,19 +420,20 @@ unsafe extern "system" fn wgl_swap_layer_buffers_detour(hdc: HDC, planes: u32) -
 /// A deleted context takes its registered objects with it; drop ours before the handle value can
 /// be reused by a new context (cleanly when the context is current, else leaked to the driver).
 unsafe extern "system" fn wgl_delete_context_detour(context: *mut c_void) -> BOOL {
-    if let Ok(mut hook) = HOOK.try_lock()
-        && let Some(wgl) = wgl()
-    {
-        if hook
-            .capture
-            .as_ref()
-            .is_some_and(|capture| capture.context == context as usize)
+    if let Some(wgl) = wgl() {
+        crate::monitor::gl::context_deleted(context, (wgl.current_context)() == context);
+    }
+    if let Ok(mut hook) = HOOK.try_lock() {
+        if let Some(wgl) = wgl()
+            && hook
+                .capture
+                .as_ref()
+                .is_some_and(|capture| capture.context == context as usize)
         {
-            let current = (wgl.current_context)() == context;
-            if let Some(mut capture) = hook.capture.take() {
-                capture.teardown(current);
-            }
+            hook.drop_capture((wgl.current_context)());
         }
+    } else {
+        let _ = CAPTURED.compare_exchange(context as usize, 0, Ordering::AcqRel, Ordering::Relaxed);
     }
     let original = ORIGINAL_DELETE_CONTEXT.load(Ordering::Acquire);
     std::mem::transmute::<*mut c_void, DeleteContextFn>(original)(context)
@@ -420,6 +451,10 @@ unsafe fn on_swap(hdc: HDC) {
         return;
     };
     let hook = &mut *guard;
+    if hook.capture.is_some() && CAPTURED.load(Ordering::Acquire) == 0 {
+        // Its handle may already belong to a new context.
+        hook.drop_capture(std::ptr::null_mut());
+    }
     let control = &mut *session.control();
     let now = qpc_100ns();
     if now < hook.retry_after {
@@ -507,7 +542,12 @@ unsafe fn frame(
             .max()
             .unwrap_or(0);
         hook.generation = hook.generation.max(existing) + 1;
-        hook.capture = Some(build(hook, control, wgl, hdc, context, width, height)?);
+        let game = GameGl::load(wgl).ok_or((STEP_INTEROP, 0))?;
+        let built = keeping_errors(&game, || {
+            build(hook, control, wgl, game, hdc, context, width, height)
+        });
+        hook.capture = Some(built?);
+        CAPTURED.store(context as usize, Ordering::Release);
     }
     let capture = hook.capture.as_mut().expect("GL capture was built");
     capture.last_capture = now;
@@ -533,7 +573,8 @@ unsafe fn frame(
     }
     // GL renders into the bridge texture (interop-locked), then the D3D side copies it into the
     // slot this thread owns through the keyed mutex.
-    blit(capture)?;
+    let game = capture.game;
+    keeping_errors(&game, || blit(capture))?;
     let slots = capture.slots.as_ref().expect("slots exist while capturing");
     let bridge = capture
         .bridge
@@ -554,25 +595,25 @@ unsafe fn frame(
 /// Back buffer -> bridge texture (flipped), with every touched piece of GL state put back.
 unsafe fn blit(capture: &mut Capture) -> Result<(), (u32, u32)> {
     let gl = capture.gl;
-    // Drain errors the game left pending so the check below is about this blit only.
-    for _ in 0..8 {
-        if (gl.get_error)() == 0 {
-            break;
-        }
-    }
     let mut object = capture.object;
     if (gl.dx_lock)(capture.interop, 1, &mut object).0 == 0 {
         return Err((STEP_FRAME, 0xE000_0021));
     }
     let saved_draw = gl_integer(&gl, GL_DRAW_FRAMEBUFFER_BINDING) as u32;
     let saved_read = gl_integer(&gl, GL_READ_FRAMEBUFFER_BINDING) as u32;
-    let scissor = (gl.is_enabled)(GL_SCISSOR_TEST) != 0;
+    let (game, viewports) = (capture.game, capture.game.has_viewports());
+    let scissor = game.is_on(GL_SCISSOR_TEST, viewports);
     let srgb = (gl.is_enabled)(GL_FRAMEBUFFER_SRGB) != 0;
+    // NVIDIA can drop blits while it is on.
+    let discard = (gl.is_enabled)(GL_RASTERIZER_DISCARD) != 0;
     if scissor {
-        (gl.disable)(GL_SCISSOR_TEST);
+        game.switch(GL_SCISSOR_TEST, false, viewports);
     }
     if srgb {
         (gl.disable)(GL_FRAMEBUFFER_SRGB);
+    }
+    if discard {
+        (gl.disable)(GL_RASTERIZER_DISCARD);
     }
     // The read-buffer selection belongs to the framebuffer object (here the default one).
     (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, 0);
@@ -608,10 +649,13 @@ unsafe fn blit(capture: &mut Capture) -> Result<(), (u32, u32)> {
     (gl.bind_framebuffer)(GL_READ_FRAMEBUFFER, saved_read);
     (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, saved_draw);
     if scissor {
-        (gl.enable)(GL_SCISSOR_TEST);
+        game.switch(GL_SCISSOR_TEST, true, viewports);
     }
     if srgb {
         (gl.enable)(GL_FRAMEBUFFER_SRGB);
+    }
+    if discard {
+        (gl.enable)(GL_RASTERIZER_DISCARD);
     }
     let unlocked = (gl.dx_unlock)(capture.interop, 1, &mut object).0 != 0;
     if error != 0 {
@@ -624,10 +668,12 @@ unsafe fn blit(capture: &mut Capture) -> Result<(), (u32, u32)> {
 }
 
 /// All failures return (step, detail); the capture so far is torn down here.
+#[allow(clippy::too_many_arguments)]
 unsafe fn build(
     hook: &mut GlHook,
     control: &mut SharedControl,
     wgl: &Wgl,
+    game: GameGl,
     hdc: HDC,
     context: *mut c_void,
     width: u32,
@@ -655,7 +701,12 @@ unsafe fn build(
     let saved_draw = gl_integer(&gl, GL_DRAW_FRAMEBUFFER_BINDING) as u32;
     (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, 0);
     let samples = gl_integer(&gl, GL_SAMPLES);
+    let double = gl_integer(&gl, GL_DOUBLEBUFFER) != 0;
     (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, saved_draw);
+    // Without a back buffer, reading it is an error, which a context without errors must not get.
+    if !double {
+        return Err((STEP_FRAME, 0));
+    }
     if samples > 0 {
         return Err((STEP_MSAA, samples as u32));
     }
@@ -669,6 +720,7 @@ unsafe fn build(
         width,
         height,
         gl,
+        game,
         device,
         d3d_context,
         interop: HANDLE::default(),
@@ -731,7 +783,7 @@ unsafe fn fill(
         .map_err(|error| (STEP_SLOTS, error.code().0 as u32))?;
     let bridge = capture.bridge.as_ref().ok_or((STEP_SLOTS, 0))?;
     let saved_texture = gl_integer(&gl, GL_TEXTURE_BINDING_2D) as u32;
-    (gl.gen_textures)(1, &mut capture.texture);
+    capture.texture = capture.game.new_texture();
     capture.object = (gl.dx_register)(
         capture.interop,
         bridge.as_raw(),
@@ -743,7 +795,9 @@ unsafe fn fill(
     if capture.object.is_invalid() {
         return Err((STEP_REGISTER, GetLastError().0));
     }
-    (gl.gen_framebuffers)(1, &mut capture.fbo);
+    let saved_draw = gl_integer(&gl, GL_DRAW_FRAMEBUFFER_BINDING) as u32;
+    capture.fbo = capture.game.new_framebuffer();
+    (gl.bind_framebuffer)(GL_DRAW_FRAMEBUFFER, saved_draw);
     let error = (gl.get_error)();
     if capture.fbo == 0 || error != 0 {
         return Err((STEP_FBO, error));

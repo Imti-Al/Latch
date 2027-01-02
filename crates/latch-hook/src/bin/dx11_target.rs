@@ -9,21 +9,32 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_DESC, DXGI_MODE_SCALING_UNSPECIFIED,
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT_UNKNOWN, DXGI_MODE_DESC, DXGI_MODE_SCALING_UNSPECIFIED,
     DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGISwapChain,
+    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_PRESENT, DXGI_PRESENT_DO_NOT_WAIT, DXGI_SWAP_CHAIN_DESC,
+    DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice1,
+    IDXGISwapChain, IDXGISwapChain3,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::w;
+use windows::core::{Interface, w};
 
 fn main() {
     if let Err(error) = run() {
         eprintln!("dx11 target failed: {error}");
         std::process::exit(1);
     }
+}
+
+// Without DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH fullscreen keeps the desktop's display mode.
+const FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG(0);
+
+fn flag(name: &str) -> bool {
+    std::env::args().any(|arg| arg == name)
 }
 
 fn option(name: &str) -> Option<u32> {
@@ -36,7 +47,12 @@ fn option(name: &str) -> Option<u32> {
 /// Standalone D3D11 app used as an external injection target. It never links the hook.
 /// Usage: dx11_target [seconds] [--resize] [--borderless]   (--resize: ResizeBuffers to 960x540 at half time)
 /// `--software N` goes on with a new swapchain on Windows' software adapter after N seconds, whose pictures
-/// the engine cannot open; with `--new-window` in a new window.
+/// the engine cannot open; with `--new-window` in a new window. `--recreate` goes on with a new device and
+/// swapchain on the same adapter at half time, with `--smaller` one of half the size.
+/// `--fullscreen` is in exclusive fullscreen (`SetFullscreenState`, at the desktop's resolution) in the second
+/// and the last quarter of the time.
+/// `--still` shows one colour.
+/// `--hdr` presents FP16 (scRGB), `--pq` 10-bit HDR10 (PQ, BT.2020); both with `--flip`.
 fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let seconds: u64 = args
@@ -46,43 +62,81 @@ fn run() -> Result<(), String> {
     let resize = std::env::args().any(|arg| arg == "--resize");
     let sync_interval = u32::from(option("--fps").is_none());
     let software = option("--software").map(|after| Duration::from_secs(after.into()));
+    let recreate = flag("--recreate");
+    let fullscreen = flag("--fullscreen");
     let new_window = std::env::args().any(|arg| arg == "--new-window");
+    if fullscreen {
+        // Otherwise a scaled desktop reports a smaller size than it has.
+        let _ = unsafe { SetProcessDPIAware() };
+    }
     let mut window = create_window()?;
-    let (mut swapchain, mut device, mut context) = create_swapchain(window, false)?;
+    let (mut swapchain, mut device, mut context) = create_swapchain(window, false, 1)?;
     let mut target_view = Some(render_target(&swapchain, &device)?);
     let duration = Duration::from_secs(seconds);
     let started = std::time::Instant::now();
     let mut frame = 0u32;
     let mut resized = false;
     let mut changed = false;
+    let mut exclusive = false;
     let mut failed = None;
+    let retry = std::env::args().any(|arg| arg == "--retry");
+    let mut refused = 0u32;
     while started.elapsed() < duration {
         frame += 1;
         pump_messages();
         if resize && !resized && started.elapsed() >= duration / 2 {
             drop(target_view.take()); // ResizeBuffers requires all backbuffer references released
-            unsafe {
-                swapchain.ResizeBuffers(
-                    0,
-                    960,
-                    540,
-                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
-                    windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_FLAG(0),
-                )
-            }
-            .map_err(|error| format!("ResizeBuffers failed: {error}"))?;
+            unsafe { swapchain.ResizeBuffers(0, 960, 540, DXGI_FORMAT_UNKNOWN, FLAGS) }
+                .map_err(|error| format!("ResizeBuffers failed: {error}"))?;
             target_view = Some(render_target(&swapchain, &device)?);
             resized = true;
         }
-        if !changed && software.is_some_and(|after| started.elapsed() >= after) {
+        let quarter = started.elapsed().as_millis() * 4 / duration.as_millis().max(1);
+        if fullscreen && exclusive != (quarter % 2 == 1) {
+            exclusive = !exclusive;
+            drop(target_view.take());
+            let state = unsafe { swapchain.SetFullscreenState(exclusive, None) };
+            unsafe { swapchain.ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, FLAGS) }
+                .map_err(|error| format!("ResizeBuffers failed: {error}"))?;
+            target_view = Some(render_target(&swapchain, &device)?);
+            let mut now = Default::default();
+            let _ = unsafe { swapchain.GetFullscreenState(Some(&mut now), None) };
+            let size = unsafe { swapchain.GetDesc() }
+                .map(|description| description.BufferDesc)
+                .unwrap_or_default();
+            eprintln!(
+                "target fullscreen wanted={exclusive} is={} {}x{} screen={}x{} {state:?}",
+                now.as_bool(),
+                size.Width,
+                size.Height,
+                unsafe { GetSystemMetrics(SM_CXSCREEN) },
+                unsafe { GetSystemMetrics(SM_CYSCREEN) },
+            );
+        }
+        let due = software.or(recreate.then_some(duration / 2));
+        if !changed && due.is_some_and(|after| started.elapsed() >= after) {
+            let replacing = std::time::Instant::now();
             drop(target_view.take());
             if new_window {
                 let _ = unsafe { DestroyWindow(window) };
                 window = open_window()?;
             }
-            (swapchain, device, context) = create_swapchain(window, true)?;
+            if flag("--flip") {
+                // A window has one flip-model swapchain at a time: the old one has to be gone first.
+                unsafe {
+                    context.ClearState();
+                    context.Flush();
+                }
+                drop(swapchain);
+            }
+            let part = if flag("--smaller") { 2 } else { 1 };
+            (swapchain, device, context) = create_swapchain(window, software.is_some(), part)?;
             target_view = Some(render_target(&swapchain, &device)?);
             changed = true;
+            eprintln!(
+                "target swapchain replaced in {} ms",
+                replacing.elapsed().as_millis()
+            );
         }
         // --fps N: exact source rate (use with --flip, which presents without vsync).
         if let Some(fps) = option("--fps") {
@@ -91,22 +145,32 @@ fn run() -> Result<(), String> {
                 std::hint::spin_loop();
             }
         }
-        let shade = (frame % 120) as f32 / 120.0;
+        let shade = if flag("--still") { 60 } else { frame % 120 } as f32 / 120.0;
         let view = target_view.as_ref().expect("render target exists");
         unsafe { context.ClearRenderTargetView(view, &[shade, 0.15, 0.35, 1.0]) };
-        unsafe {
-            if let Err(error) = swapchain
-                .Present(
-                    sync_interval,
-                    windows::Win32::Graphics::Dxgi::DXGI_PRESENT(0),
-                )
-                .ok()
-            {
+        // --retry: does not wait for the queue of frames, but presents the same frame until it fits.
+        let (interval, flags) = if retry {
+            (1, DXGI_PRESENT_DO_NOT_WAIT)
+        } else {
+            (sync_interval, DXGI_PRESENT(0))
+        };
+        loop {
+            let result = unsafe { swapchain.Present(interval, flags) };
+            if result == DXGI_ERROR_WAS_STILL_DRAWING {
+                refused += 1;
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            if let Err(error) = result.ok() {
                 failed.get_or_insert(error);
             }
-        };
+            break;
+        }
     }
-    eprintln!("target presents={frame} resized={resized}");
+    if exclusive {
+        let _ = unsafe { swapchain.SetFullscreenState(false, None) };
+    }
+    eprintln!("target presents={frame} resized={resized} refused={refused}");
     if let Some(error) = failed {
         return Err(format!("Present failed: {error}"));
     }
@@ -178,18 +242,28 @@ fn open_window() -> Result<HWND, String> {
 fn create_swapchain(
     window: HWND,
     software: bool,
+    part: i32,
 ) -> Result<(IDXGISwapChain, ID3D11Device, ID3D11DeviceContext), String> {
+    let (width, height) = if flag("--fullscreen") {
+        unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) }
+    } else {
+        (640, 360)
+    };
     let description = DXGI_SWAP_CHAIN_DESC {
         BufferDesc: DXGI_MODE_DESC {
-            Width: 640,
-            Height: 360,
+            Width: (width / part) as u32,
+            Height: (height / part) as u32,
             RefreshRate: DXGI_RATIONAL {
                 Numerator: 60,
                 Denominator: 1,
             },
             // --srgb exercises the hook's sRGB→UNORM shared-format mapping (RGBA order too).
-            Format: if std::env::args().any(|arg| arg == "--srgb") {
-                windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            Format: if flag("--srgb") {
+                DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+            } else if flag("--hdr") {
+                DXGI_FORMAT_R16G16B16A16_FLOAT
+            } else if flag("--pq") {
+                DXGI_FORMAT_R10G10B10A2_UNORM
             } else {
                 DXGI_FORMAT_B8G8R8A8_UNORM
             },
@@ -215,7 +289,7 @@ fn create_swapchain(
         } else {
             DXGI_SWAP_EFFECT_DISCARD
         },
-        Flags: 0,
+        Flags: FLAGS.0 as u32,
     };
     let levels = [D3D_FEATURE_LEVEL_11_0];
     let mut swapchain = None;
@@ -242,8 +316,30 @@ fn create_swapchain(
         )
         .map_err(|error| error.to_string())?;
     }
+    let swapchain: IDXGISwapChain =
+        swapchain.ok_or_else(|| "swapchain creation returned no swapchain".to_owned())?;
+    if flag("--retry") {
+        // Room for one frame: the next one is refused until that is shown.
+        let set = swapchain
+            .cast::<IDXGISwapChain3>()
+            .and_then(|swapchain| unsafe { swapchain.GetDevice::<IDXGIDevice1>() })
+            .and_then(|device| unsafe { device.SetMaximumFrameLatency(1) });
+        if let Err(error) = set {
+            eprintln!("target: frame latency not set: {error}");
+        }
+    }
+    if flag("--pq") {
+        let set = swapchain
+            .cast::<IDXGISwapChain3>()
+            .and_then(|swapchain| unsafe {
+                swapchain.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
+            });
+        if let Err(error) = set {
+            eprintln!("target: HDR10 colour space not set: {error}");
+        }
+    }
     Ok((
-        swapchain.ok_or_else(|| "swapchain creation returned no swapchain".to_owned())?,
+        swapchain,
         device.ok_or_else(|| "swapchain creation returned no device".to_owned())?,
         context.ok_or_else(|| "swapchain creation returned no context".to_owned())?,
     ))

@@ -130,6 +130,11 @@ fn hook_label(last_step: u32) -> &'static str {
 }
 
 /// The producer's fault count and last error, if its control block exists.
+/// The hook is in the game and has neither failed nor been given anything to capture.
+pub fn is_waiting(pid: u32) -> bool {
+    producer_fault(pid).is_some_and(|(faults, _)| faults == 0)
+}
+
 fn producer_fault(pid: u32) -> Option<(u32, u32)> {
     unsafe {
         let mapping = OpenFileMappingW(

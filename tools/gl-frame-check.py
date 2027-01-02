@@ -3,6 +3,7 @@
 gl_target draws the top half red, the bottom half blue and a yellow block in the bottom-left
 quarter. The last frame of the file is decoded and sampled; an upside-down (or mirrored) capture
 fails. Exit status 1 on failure. Prints one JSON line.
+--clean: instead, no frame may contain the monitor's picture that tools/gl-monitor.py had put there.
 """
 import json
 import os
@@ -26,6 +27,18 @@ def last_frame(path):
     return width, height, pixels
 
 
+def clean(path):
+    # Inside the magenta quarter at each of its places; the app is red there.
+    data = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", "crop=8:8:32:40", "-f", "rawvideo",
+                           "-pix_fmt", "rgb24", "-"], check=True, capture_output=True).stdout
+    frames = [data[start:start + 192] for start in range(0, len(data), 192)]
+    marked = sum(max(frame[2::3]) > 60 for frame in frames)
+    red = sum(min(frame[0::3]) > 150 for frame in frames)
+    ok = len(frames) > 100 and marked == 0 and red == len(frames)
+    print(json.dumps({"file": path, "ok": ok, "frames": len(frames), "with the picture": marked, "red": red}))
+    return 0 if ok else 1
+
+
 def main(path):
     width, height, pixels = last_frame(path)
 
@@ -47,4 +60,4 @@ def main(path):
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+    sys.exit((clean if "--clean" in sys.argv else main)(sys.argv[1]))

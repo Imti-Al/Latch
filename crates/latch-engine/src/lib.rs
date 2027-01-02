@@ -24,6 +24,8 @@ pub mod hook_spike;
 pub mod meters;
 #[cfg(windows)]
 pub mod mixer;
+#[cfg(windows)]
+pub mod monitor;
 pub mod mux;
 #[cfg(windows)]
 pub mod nvenc;

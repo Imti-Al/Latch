@@ -1,5 +1,5 @@
 import { ScrollView } from "std-widgets.slint";
-import { Button, Card, Chips, Dropdown, Heading, IconButton, ListRow, Note, TextField } from "../../latch-shared/ui/controls.slint";
+import { Button, Card, Chips, Dropdown, Heading, IconButton, ListRow, Note, PositionGrid, Slider, TextField } from "../../latch-shared/ui/controls.slint";
 import { Icons } from "../../latch-shared/ui/icons.slint";
 import { Theme } from "../../latch-shared/ui/theme.slint";
 import { Foot, Group, KeyRow, LevelRow, Row, StackedRow, StateCard, SwitchRow } from "widgets.slint";
@@ -19,7 +19,7 @@ export component Sidebar inherits Window {
     default-font-size: Theme.font;
 
     /// 0 main, 1 list of settings, 2 shortcuts, 4 general, 5 audio, 6 quality and replay, 7 storage, 8 capture,
-    /// 9 notifications
+    /// 9 notifications, 10 performance monitor
     in-out property <int> page: 0;
     in property <string> page-title: "Latch";
     /// Docked at the right edge of the screen instead of the left one.
@@ -71,6 +71,14 @@ export component Sidebar inherits Window {
     in-out property <int> notification-position;
     /// The seconds less one.
     in-out property <int> notification-seconds;
+    /// The numbers of the performance monitor, in the order of `MonitorSetting`, and their limits.
+    in property <[int]> monitor;
+    in property <[int]> monitor-least;
+    in property <[int]> monitor-most;
+    /// The second one, for the picker.
+    in-out property <int> monitor-detail;
+    in property <bool> monitor-graph;
+    in property <bool> monitor-visible;
     in property <bool> recording-includes-replay;
     in property <bool> audio-system;
     in property <bool> audio-mixed;
@@ -97,7 +105,7 @@ export component Sidebar inherits Window {
     /// What the captured game does differently; empty when nothing.
     in property <string> overrides;
     in property <bool> microphone-overridden;
-    /// Save replay, record, replay, sidebar, screenshot, push to talk, tray menu, switch source.
+    /// Save replay, record, replay, sidebar, screenshot, push to talk, tray menu, switch source, performance monitor.
     in property <[string]> hotkeys;
     /// 0 always on, 1 push to talk, 2 off; -1 not known yet
     in property <int> microphone-mode: -1;
@@ -122,6 +130,7 @@ export component Sidebar inherits Window {
     callback pick-monitor(int);
     callback pick-position(int);
     callback pick-seconds(int);
+    callback set-monitor(int, int);
     callback save-video(string, string, string);
     callback pick-preset(int);
     callback pick-format(int);
@@ -271,6 +280,7 @@ export component Sidebar inherits Window {
                             { number: 6, name: "Push to talk (hold)", about: "Used when the microphone is set to Push to talk." },
                             { number: 7, name: "Open the tray menu", about: "The same as a click on the icon near the clock." },
                             { number: 8, name: "Switch source", about: "Between the game and the second source." },
+                            { number: 9, name: "Performance monitor", about: "Off, bar, panel." },
                         ]: KeyRow {
                             first: index == 0;
                             name: shortcut.name;
@@ -306,6 +316,7 @@ export component Sidebar inherits Window {
                         Heading { text: "Which ones"; }
                         for group[index] in [
                             { name: "Capture started or ended", about: "" },
+                            { name: "Capture switched", about: "To another source, or between the game hook and Windows capture." },
                             { name: "Instant replay on or off", about: "" },
                             { name: "Replay saved", about: "" },
                             { name: "Recording started or saved", about: "" },
@@ -346,6 +357,66 @@ export component Sidebar inherits Window {
                             }
                         }
                     }
+
+                    if root.page == 10 && root.known: Card {
+                        Row {
+                            first: true;
+                            name: "Show";
+                            Chips { label: "Show"; options: ["Off", "Bar", "Panel"]; selected: root.monitor[0]; enabled: root.ready; picked(view) => { root.set-monitor(0, view); } }
+                        }
+                        Row {
+                            name: "Detail";
+                            Dropdown {
+                                width: 190px;
+                                model: ["FPS", "FPS details", "FPS, CPU and GPU use", "Full details"];
+                                current-index <=> root.monitor-detail;
+                                enabled: root.ready;
+                                accessible-label: "Detail";
+                                selected(value) => { root.set-monitor(1, self.current-index); }
+                            }
+                        }
+                        SwitchRow { name: "Graph"; explanation: "Frame times of the last 10 seconds"; checked: root.monitor-graph; enabled: root.ready && root.monitor[1] > 0; toggled(value) => { root.set-flag(12, value); } }
+                        Row {
+                            name: "Position";
+                            PositionGrid { label: "Position"; cell: 34px; selected: root.monitor[2]; enabled: root.ready; picked(place) => { root.set-monitor(2, place); } }
+                        }
+                        for slider in [
+                            { setting: 3, name: "Text size", step: 1 },
+                            { setting: 4, name: "Contrast", step: 5 },
+                            { setting: 5, name: "Background opacity", step: 5 },
+                        ]: Row {
+                            name: slider.name;
+                            Slider {
+                                width: 130px;
+                                name: slider.name;
+                                minimum: root.monitor-least[slider.setting];
+                                maximum: root.monitor-most[slider.setting];
+                                step: slider.step;
+                                value: root.monitor[slider.setting];
+                                enabled: root.ready;
+                                picked(value) => { root.set-monitor(slider.setting, round(value)); }
+                            }
+                        }
+                        KeyRow {
+                            name: "Shortcut";
+                            explanation: "Off, bar, panel";
+                            keys: root.hotkeys[8] == "" ? "None" : root.hotkeys[8];
+                            waiting: root.hotkey-capture == 9;
+                            enabled: root.ready;
+                            clicked => { root.capture-key(9); }
+                        }
+                    }
+                    if root.page == 10 && root.known: Card {
+                        SwitchRow {
+                            first: true;
+                            name: "Visible to other capture apps";
+                            explanation: "OBS and Discord when they capture the display, and Latch's own display recordings. What is drawn inside a game cannot be hidden from them.";
+                            checked: root.monitor-visible;
+                            enabled: root.ready;
+                            toggled(value) => { root.set-flag(13, value); }
+                        }
+                    }
+                    if root.page == 10 && root.known: Note { text: "Status indicators and FPS in games without the hook: in the Latch app, under Performance monitor."; }
 
                     if root.page == 5 && root.known: Card {
                         Heading { text: "Game sound"; }
@@ -499,11 +570,21 @@ export component Sidebar inherits Window {
                 if root.config-note != "": Note { text: root.config-note; max-height: 52px; overflow: elide; }
                 if root.notice != "": Note { text: root.notice; warn: true; max-height: 68px; overflow: elide; }
             }
-            if root.page == 0: VerticalLayout {
+            if root.page == 0: HorizontalLayout {
                 padding: 14px;
                 padding-top: 8px;
-                padding-bottom: 10px;
-                ListRow { text: "Settings"; icon: Icons.settings; clicked => { root.navigate(1); } }
+                spacing: 8px;
+                Button {
+                    width: 172px;
+                    height: 44px;
+                    text: "Monitor";
+                    detail: !root.known ? "" : root.monitor[0] == 2 ? "Panel" : root.monitor[0] == 1 ? "Bar" : "Off";
+                    accessible-label: self.detail == "" ? self.text : self.text + ": " + self.detail;
+                    icon: Icons.monitor;
+                    icon-colour: Theme.accent;
+                    clicked => { root.navigate(10); }
+                }
+                Button { width: 172px; height: 44px; text: "Settings"; icon: Icons.settings; icon-colour: Theme.dim; clicked => { root.navigate(1); } }
             }
         }
 

@@ -22,7 +22,7 @@ function files { @(Get-ChildItem "$work\out" -Recurse -Filter *.mkv -ErrorAction
 function start-engine([string]$codec) {
     @{ output_directory = "$work\out"; auto_capture = $false; video_codec = $codec; notifications = $false; overlay_notifications = $false
        audio = @{ system = $true; microphone = $false }
-       hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'
+       hotkeys = @{ save_replay = 'Ctrl+Shift+F13'; toggle_recording = 'Ctrl+Shift+F14'; toggle_replay = 'Ctrl+Shift+F15'; toggle_monitor = 'Ctrl+Shift+F19'
                     toggle_sidebar = 'Ctrl+Shift+F16'; screenshot = 'Ctrl+Shift+F17' } } |
         ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
     $script:eng = Start-Process $engine -ArgumentList '--serve' -PassThru -WindowStyle Hidden -RedirectStandardError "$work\$codec.log"

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::monitor::{MonitorConfig, StatusIndicators};
 use crate::profile::{
     Appearance, AudioProfile, ExportAudio, GameProfile, ReplayProfile, VideoCodec, program_key,
 };
@@ -19,6 +20,8 @@ pub struct Hotkeys {
     pub open_popup: String,
     /// Switches a running capture between the game and the second source. Empty = no shortcut, the default.
     pub switch_source: String,
+    /// Off, bar, panel of the performance monitor. May be empty.
+    pub toggle_monitor: String,
     /// Held to talk when `audio.microphone_mode` is `push_to_talk`. Only watched, never taken from
     /// the game, so it may be a bare key or a mouse button and match the game's own key.
     pub push_to_talk: String,
@@ -35,6 +38,7 @@ impl Default for Hotkeys {
             screenshot: "Alt+F1".into(),
             open_popup: String::new(),
             switch_source: String::new(),
+            toggle_monitor: "Alt+R".into(),
             push_to_talk: "V".into(),
         }
     }
@@ -49,6 +53,7 @@ impl Hotkeys {
             toggle_replay: "Ctrl+Alt+B".into(),
             toggle_sidebar: "Ctrl+Alt+Z".into(),
             screenshot: "Ctrl+Alt+X".into(),
+            toggle_monitor: "Ctrl+Alt+M".into(),
             ..Self::default()
         }
     }
@@ -155,6 +160,7 @@ impl NotificationPosition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationGroup {
     Capture,
+    CaptureSwitched,
     Replay,
     ReplaySaved,
     Recording,
@@ -164,8 +170,9 @@ pub enum NotificationGroup {
 
 impl NotificationGroup {
     /// In the order the UIs list them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Capture,
+        Self::CaptureSwitched,
         Self::Replay,
         Self::ReplaySaved,
         Self::Recording,
@@ -180,6 +187,8 @@ impl NotificationGroup {
 pub struct NotificationTypes {
     /// Capture started or ended.
     pub capture: bool,
+    /// A running capture changed to another source, or between the game hook and Windows' capture.
+    pub capture_switched: bool,
     /// Instant replay switched on or off.
     pub replay: bool,
     pub replay_saved: bool,
@@ -193,6 +202,7 @@ impl Default for NotificationTypes {
     fn default() -> Self {
         Self {
             capture: true,
+            capture_switched: true,
             replay: true,
             replay_saved: true,
             recording: true,
@@ -210,6 +220,7 @@ impl NotificationTypes {
     pub fn switch(&mut self, group: NotificationGroup) -> &mut bool {
         match group {
             NotificationGroup::Capture => &mut self.capture,
+            NotificationGroup::CaptureSwitched => &mut self.capture_switched,
             NotificationGroup::Replay => &mut self.replay,
             NotificationGroup::ReplaySaved => &mut self.replay_saved,
             NotificationGroup::Recording => &mut self.recording,
@@ -243,6 +254,10 @@ pub struct EngineConfig {
     /// Edge of the game's monitor the sidebar opens at.
     pub sidebar_side: SidebarSide,
     pub sidebar_monitor: SidebarMonitor,
+    pub monitor: MonitorConfig,
+    pub status_indicators: StatusIndicators,
+    /// At the user's own risk: lets `GameProfile::hook_despite_anti_cheat` work. Alone it changes nothing.
+    pub allow_hook_with_anti_cheat: bool,
     /// Opt in to Latch's per-user implicit Vulkan layer; off avoids loading it into Vulkan apps.
     pub vulkan_layer: bool,
     /// Arm by itself when a game comes to the front: a fullscreen one, or with a `Window` target
@@ -288,6 +303,9 @@ impl Default for EngineConfig {
             overlay_sidebar: false,
             sidebar_side: SidebarSide::default(),
             sidebar_monitor: SidebarMonitor::default(),
+            monitor: MonitorConfig::default(),
+            status_indicators: StatusIndicators::default(),
+            allow_hook_with_anti_cheat: false,
             vulkan_layer: false,
             auto_capture: true,
             auto_capture_ignore: Vec::new(),
@@ -378,6 +396,14 @@ impl EngineConfig {
         config
     }
 
+    /// Whether the user accepted the risk of a ban for this program.
+    pub fn hooks_despite_anti_cheat(&self, executable: &str) -> bool {
+        self.allow_hook_with_anti_cheat
+            && self
+                .game_profile(executable)
+                .is_some_and(|profile| profile.hook_despite_anti_cheat)
+    }
+
     fn validate_video(&self) -> Result<(), String> {
         if !(1..=200).contains(&self.bitrate_mbps) {
             return Err("bitrate_mbps must be between 1 and 200".into());
@@ -422,7 +448,11 @@ impl EngineConfig {
         ] {
             parse_hotkey(hotkey)?;
         }
-        for optional in [&self.hotkeys.open_popup, &self.hotkeys.switch_source] {
+        for optional in [
+            &self.hotkeys.open_popup,
+            &self.hotkeys.switch_source,
+            &self.hotkeys.toggle_monitor,
+        ] {
             if !optional.is_empty() {
                 parse_hotkey(optional)?;
             }
@@ -439,6 +469,7 @@ impl EngineConfig {
             _ => {}
         }
         parse_held_key(&self.hotkeys.push_to_talk)?;
+        self.monitor.validate()?;
         if !NOTIFICATION_SECONDS.contains(&self.notification_seconds) {
             return Err(format!(
                 "notification_seconds must be between {} and {}",

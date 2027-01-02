@@ -120,6 +120,10 @@ export component Press inherits Rectangle {
 
 export component Button inherits Press {
     in property <bool> primary;
+    /// Does something that can harm the user.
+    in property <bool> danger;
+    /// After the text, such as what is chosen now.
+    in property <string> detail;
     /// It is on, such as the loop.
     in property <bool> active;
     in property <string> icon;
@@ -127,15 +131,16 @@ export component Button inherits Press {
     /// Only the icon.
     in property <bool> small;
     in property <length> font-size: Theme.font;
-    property <color> foreground: root.primary ? Theme.on-fill : Theme.text;
+    property <color> foreground: root.danger ? Theme.background : root.primary ? Theme.on-fill : Theme.text;
     height: Theme.control;
     min-width: content.preferred-width;
     preferred-width: content.preferred-width;
     horizontal-stretch: 0;
     border-radius: Theme.radius;
     border-width: 1px;
-    border-color: root.active ? Theme.accent : root.primary ? self.background : root.hover ? Theme.faint : Theme.line;
-    background: root.primary ? (root.down ? Theme.fill-pressed : root.hover ? Theme.fill-hover : Theme.fill)
+    border-color: root.active ? Theme.accent : root.primary || root.danger ? self.background : root.hover ? Theme.faint : Theme.line;
+    background: root.danger ? (root.down ? Theme.recording.darker(20%) : root.hover ? Theme.recording.darker(10%) : Theme.recording)
+        : root.primary ? (root.down ? Theme.fill-pressed : root.hover ? Theme.fill-hover : Theme.fill)
         : root.active ? Theme.soft : root.down ? Theme.pressed : Theme.raised;
     opacity: root.enabled ? 1 : Theme.disabled-opacity;
     content := HorizontalLayout {
@@ -144,7 +149,8 @@ export component Button inherits Press {
         spacing: 7px;
         alignment: center;
         if root.icon != "": VerticalLayout { alignment: center; Icon { path: root.icon; tint: root.icon-colour; } }
-        if !root.small: Text { text: root.text; color: root.foreground; font-size: root.font-size; vertical-alignment: center; overflow: elide; }
+        if !root.small: Text { text: root.text; color: root.foreground; font-size: root.font-size; font-weight: root.danger ? 600 : 400; vertical-alignment: center; overflow: elide; }
+        if !root.small && root.detail != "": Text { text: root.detail; color: Theme.dim; font-size: root.font-size; vertical-alignment: center; }
     }
 }
 
@@ -284,24 +290,88 @@ export component Toggle inherits Press {
     }
 }
 
+/// A sentence to agree to.
+export component CheckBox inherits Press {
+    in-out property <bool> checked;
+    height: 26px;
+    border-radius: 4px;
+    clicked => { root.checked = !root.checked; }
+    accessible-role: checkbox;
+    accessible-checkable: true;
+    accessible-checked: root.checked;
+    HorizontalLayout {
+        spacing: 10px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 3px;
+                border-width: 1px;
+                border-color: root.checked ? self.background : root.hover ? Theme.dim : Theme.outline;
+                background: root.checked ? Theme.fill : Theme.field;
+                if root.checked: Icon { width: 13px; height: 13px; thickness: 3; path: Icons.tick; tint: Theme.on-fill; }
+            }
+        }
+        Text { text: root.text; color: Theme.text; font-size: Theme.font; vertical-alignment: center; horizontal-stretch: 1; overflow: elide; }
+    }
+}
+
+export global Positions {
+    /// In the order of `ScreenPosition::ALL`.
+    out property <[string]> names: ["Top left", "Top centre", "Top right", "Bottom left", "Bottom centre", "Bottom right"];
+}
+
+/// A place on the screen, as six cells the way they lie on it.
+export component PositionGrid inherits VerticalLayout {
+    in property <string> label;
+    in property <int> selected;
+    in property <bool> enabled: true;
+    in property <length> cell: 40px;
+    callback picked(int);
+    spacing: 4px;
+    alignment: center;
+    for row in 2: HorizontalLayout {
+        spacing: 4px;
+        alignment: end;
+        for column in 3: Press {
+            property <int> index: row * 3 + column;
+            property <bool> chosen: root.selected == self.index;
+            text: root.label + ": " + Positions.names[self.index];
+            enabled: root.enabled;
+            width: root.cell;
+            height: 22px;
+            border-radius: 5px;
+            border-width: 1px;
+            border-color: self.chosen ? Theme.accent : self.hover ? Theme.faint : Theme.line;
+            background: self.chosen ? Theme.soft : self.down ? Theme.pressed : Theme.raised;
+            opacity: self.enabled ? 1 : Theme.disabled-opacity;
+            accessible-checkable: true;
+            accessible-checked: self.chosen;
+            clicked => { root.picked(self.index); }
+        }
+    }
+}
+
 /// A thin track to click or drag, such as the volume. Children lie on the track.
 export component Slider inherits Rectangle {
     in property <string> name;
     in property <float> value;
+    in property <float> minimum: 0;
     in property <float> maximum: 1;
     in property <float> step: 0.05;
     in property <bool> enabled: true;
     out property <bool> focused: scope.has-focus;
     callback picked(float);
-    property <float> share: root.maximum > 0 ? clamp(root.value / root.maximum, 0, 1) : 0;
-    function pick(value: float) { if (root.enabled) { root.picked(clamp(value, 0, root.maximum)); } }
+    property <float> share: root.maximum > root.minimum ? clamp((root.value - root.minimum) / (root.maximum - root.minimum), 0, 1) : 0;
+    function pick(value: float) { if (root.enabled) { root.picked(clamp(value, root.minimum, root.maximum)); } }
     height: 28px;
     opacity: root.enabled ? 1 : Theme.disabled-opacity;
     accessible-role: slider;
     accessible-label: root.name;
     accessible-enabled: root.enabled;
     accessible-value: root.value;
-    accessible-value-minimum: 0;
+    accessible-value-minimum: root.minimum;
     accessible-value-maximum: root.maximum;
     accessible-value-step: root.step;
     accessible-action-set-value(value) => { root.pick(value.to-float()); }
@@ -334,14 +404,14 @@ export component Slider inherits Rectangle {
             if (!root.enabled) { return reject; }
             if (event.text == Key.LeftArrow || event.text == Key.DownArrow) { root.pick(root.value - root.step); return accept; }
             if (event.text == Key.RightArrow || event.text == Key.UpArrow) { root.pick(root.value + root.step); return accept; }
-            if (event.text == Key.Home) { root.pick(0); return accept; }
+            if (event.text == Key.Home) { root.pick(root.minimum); return accept; }
             if (event.text == Key.End) { root.pick(root.maximum); return accept; }
             return reject;
         }
         touch := TouchArea {
             enabled: root.enabled;
             mouse-cursor: pointer;
-            function pick() { root.pick(self.mouse-x / self.width * root.maximum); }
+            function pick() { root.pick(root.minimum + self.mouse-x / self.width * (root.maximum - root.minimum)); }
             pointer-event(event) => { if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) { self.pick(); } }
             moved => { self.pick(); }
         }

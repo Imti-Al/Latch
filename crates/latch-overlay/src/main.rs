@@ -16,12 +16,13 @@ use std::time::{Duration, Instant};
 use latch_shared::{
     Appearance, AudioDeviceInfo, AudioProfile, AudioTracks, CaptureSources, CaptureTarget,
     ControlCommand, ControlRequest, DeviceView, EngineConfig, EngineEvent, EngineStatus,
-    MIN_STORAGE_LIMIT_GB, MeterFeed, MeterLevel, MonitorInfo, NotificationGroup,
-    NotificationPosition, QUALITY_PRESETS, SecondSource, SidebarMonitor, SidebarSide, TargetView,
-    Topic, VIDEO_CODECS, captured_hotkey, clears_hotkey, clock, device_view, edit_config,
-    fetch_audio_devices, fetch_config, format_warning, microphone_mode, overrides_note, request,
-    saved_note, second_source_view, set_microphone_mode, set_mixed_tracks, sidebar_monitor_view,
-    source_level, stored_config, subscribe, switch_view, target_view, update_video,
+    MIN_STORAGE_LIMIT_GB, MeterFeed, MeterLevel, MonitorInfo, MonitorSetting, MonitorViewFollower,
+    NotificationGroup, NotificationPosition, QUALITY_PRESETS, SecondSource, SidebarMonitor,
+    SidebarSide, TargetView, Topic, VIDEO_CODECS, captured_hotkey, clears_hotkey, clock,
+    device_view, edit_config, fetch_audio_devices, fetch_config, format_warning, microphone_mode,
+    overrides_note, request, saved_note, second_source_view, set_microphone_mode, set_mixed_tracks,
+    sidebar_monitor_view, source_level, stored_config, subscribe, switch_view, target_view,
+    update_video,
 };
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, Weak};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
@@ -63,6 +64,12 @@ static CLOSING: AtomicBool = AtomicBool::new(false);
 const PUSH_TO_TALK: i32 = 6;
 const OPEN_POPUP: i32 = 7;
 const SWITCH_SOURCE: i32 = 8;
+const TOGGLE_MONITOR: i32 = 9;
+
+/// An edit reads the settings, changes them and writes them back: never two at once.
+static EDITING: Mutex<()> = Mutex::new(());
+
+type Slid = [Option<i32>; MonitorSetting::ALL.len()];
 
 thread_local! {
     static DEVICES: RefCell<Vec<AudioDeviceInfo>> = const { RefCell::new(Vec::new()) };
@@ -88,6 +95,11 @@ thread_local! {
     static SOURCES: RefCell<Option<CaptureSources>> = const { RefCell::new(None) };
     /// The settings behind the entries of the second source picker.
     static SECONDS: RefCell<Vec<SecondSource>> = RefCell::default();
+    static VIEW: RefCell<MonitorViewFollower> = RefCell::default();
+    /// Values of the monitor's sliders that the engine does not have yet.
+    static SLID: Cell<Slid> = const { Cell::new([None; MonitorSetting::ALL.len()]) };
+    /// Some of them are being stored.
+    static SLIDING: Cell<bool> = const { Cell::new(false) };
 }
 
 type Rect = (i32, i32, i32, i32);
@@ -129,6 +141,7 @@ fn page_title(page: i32) -> &'static str {
         7 => "Storage",
         8 => "Capture",
         9 => "Notifications",
+        10 => "Monitor",
         _ => "Latch",
     }
 }
@@ -190,6 +203,9 @@ fn show_notes(ui: &Sidebar) {
 
 fn show(ui: &Sidebar, status: Option<EngineStatus>, choices: &Mutex<Choices>) {
     STATUS.set(status.clone());
+    let view = status.as_ref().and_then(|status| status.monitor_view);
+    VIEW.with_borrow_mut(|follower| follower.tell(view));
+    follow_view(ui);
     show_notes(ui);
     let Some(s) = status else {
         ui.set_connection(Connection::Offline);
@@ -344,6 +360,86 @@ fn show_picked(ui: &Sidebar) {
     ui.set_notification_seconds(seconds);
 }
 
+/// The performance monitor, from the last settings and what its sliders were moved to since.
+fn show_monitor(ui: &Sidebar) {
+    CONFIG.with_borrow(|config| {
+        let Some(config) = config else { return };
+        let values: Vec<i32> = MonitorSetting::ALL
+            .iter()
+            .zip(SLID.get())
+            .map(|(setting, slid)| slid.unwrap_or_else(|| setting.get(config)))
+            .collect();
+        ui.set_monitor(ModelRc::from(values.as_slice()));
+        ui.set_monitor_detail(MonitorSetting::Detail.get(config));
+        ui.set_monitor_graph(config.monitor.graph);
+        ui.set_monitor_visible(config.monitor.visible_to_capture);
+    });
+}
+
+/// Takes over the monitor's view from the status, unless an answer is still to come: it is done again then.
+fn follow_view(ui: &Sidebar) {
+    if ui.get_config_busy() || SLIDING.get() {
+        return;
+    }
+    let changed = CONFIG.with_borrow_mut(|config| {
+        let config = config.as_mut();
+        config.is_some_and(|config| VIEW.with_borrow_mut(|view| view.follow(config)))
+    });
+    if changed {
+        show_monitor(ui);
+    }
+}
+
+/// Shows the value of a slider at once. While one is being stored, only the last one after it waits.
+fn slide(ui: &Sidebar, place: usize, value: i32) {
+    let mut slid = SLID.get();
+    slid[place] = Some(value);
+    SLID.set(slid);
+    show_monitor(ui);
+    if !SLIDING.get() {
+        store_slid(ui);
+    }
+}
+
+fn store_slid(ui: &Sidebar) {
+    let slid = SLID.get();
+    SLIDING.set(slid != Slid::default());
+    if !SLIDING.get() {
+        return;
+    }
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let _editing = EDITING.lock();
+        let outcome = edit_config(|config| {
+            for (setting, value) in MonitorSetting::ALL.iter().zip(slid) {
+                if let Some(value) = value {
+                    setting.set(config, value);
+                }
+            }
+            Ok(())
+        });
+        let _ = weak.upgrade_in_event_loop(move |ui| {
+            match outcome {
+                Ok((config, _)) => {
+                    let mut newer = SLID.get();
+                    for (newer, stored) in newer.iter_mut().zip(slid) {
+                        newer.take_if(|newer| Some(*newer) == stored);
+                    }
+                    SLID.set(newer);
+                    apply_config(&ui, &config);
+                }
+                Err(error) => {
+                    SLID.set(Slid::default());
+                    show_monitor(&ui);
+                    ui.set_notice(error.into());
+                }
+            }
+            store_slid(&ui);
+            follow_view(&ui);
+        });
+    });
+}
+
 fn show_levels(ui: &Sidebar, levels: Option<Vec<MeterLevel>>) {
     let (bar, text) = source_level(levels.as_deref(), "system", ui.get_audio_system());
     ui.set_system_level(bar);
@@ -434,7 +530,7 @@ fn pressed_keys(
     text: &str,
     [control, alt, shift, meta]: [bool; 4],
 ) -> Result<Option<String>, String> {
-    if matches!(field, OPEN_POPUP | SWITCH_SOURCE) && clears_hotkey(text) {
+    if matches!(field, OPEN_POPUP | SWITCH_SOURCE | TOGGLE_MONITOR) && clears_hotkey(text) {
         return Ok(Some(String::new()));
     }
     captured_hotkey(text, control, alt, shift, meta, field == PUSH_TO_TALK)
@@ -495,6 +591,7 @@ fn apply_config(ui: &Sidebar, config: &EngineConfig) {
     ui.set_return_with_game(config.source_switch.return_with_game);
     ui.set_keep_after_game(config.source_switch.keep_after_game);
     show_second(ui);
+    show_monitor(ui);
     let keys = &config.hotkeys;
     let hotkeys = [
         &keys.save_replay,
@@ -505,6 +602,7 @@ fn apply_config(ui: &Sidebar, config: &EngineConfig) {
         &keys.push_to_talk,
         &keys.open_popup,
         &keys.switch_source,
+        &keys.toggle_monitor,
     ];
     ui.set_hotkeys(ModelRc::from(hotkeys.map(SharedString::from)));
     ui.set_microphone_mode(microphone_mode(&config.audio));
@@ -542,6 +640,7 @@ fn refresh_config(weak: &Weak<Sidebar>) {
                 }
                 Err(_) => {}
             }
+            follow_view(&ui);
         });
     });
 }
@@ -570,6 +669,7 @@ where
     }
     let weak = weak.clone();
     std::thread::spawn(move || {
+        let _editing = EDITING.lock();
         let outcome = edit_config(change);
         let _ = weak.upgrade_in_event_loop(move |ui| {
             ui.set_config_busy(false);
@@ -584,9 +684,11 @@ where
                     show_picked(&ui);
                     show_monitors(&ui);
                     show_second(&ui);
+                    show_monitor(&ui);
                     ui.set_notice(error.into());
                 }
             }
+            follow_view(&ui);
         });
     });
 }
@@ -1106,7 +1208,9 @@ fn main() -> Result<(), slint::PlatformError> {
                     9 => set_mixed_tracks(&mut config.audio, value),
                     10 => config.source_switch.return_with_game = value,
                     11 => config.source_switch.keep_after_game = value,
-                    20..=25 => {
+                    12 => config.monitor.graph = value,
+                    13 => config.monitor.visible_to_capture = value,
+                    20..=26 => {
                         let group = NotificationGroup::ALL[field as usize - 20];
                         *config.notification_types.switch(group) = value;
                     }
@@ -1160,6 +1264,26 @@ fn main() -> Result<(), slint::PlatformError> {
         move |index| {
             change_config(&weak, false, move |config| {
                 config.notification_seconds = index as u32 + 1;
+                Ok(())
+            });
+        }
+    });
+    let ranges = MonitorSetting::ALL.map(MonitorSetting::range);
+    ui.set_monitor_least(ModelRc::from(ranges.map(|(least, _)| least)));
+    ui.set_monitor_most(ModelRc::from(ranges.map(|(_, most)| most)));
+    ui.on_set_monitor({
+        let weak = weak.clone();
+        move |place, value| {
+            let place = place as usize;
+            let (Some(ui), Some(&setting)) = (weak.upgrade(), MonitorSetting::ALL.get(place))
+            else {
+                return;
+            };
+            if setting.slides() {
+                return slide(&ui, place, value);
+            }
+            change_config(&weak, false, move |config| {
+                setting.set(config, value);
                 Ok(())
             });
         }
@@ -1274,6 +1398,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     PUSH_TO_TALK => config.hotkeys.push_to_talk = combo,
                     OPEN_POPUP => config.hotkeys.open_popup = combo,
                     SWITCH_SOURCE => config.hotkeys.switch_source = combo,
+                    TOGGLE_MONITOR => config.hotkeys.toggle_monitor = combo,
                     _ => return Err("unknown hotkey".into()),
                 }
                 Ok(())
@@ -1494,13 +1619,37 @@ mod tests {
         }]);
         show_monitors(&ui);
         assert_eq!(chosen().unwrap(), "Chosen display (not connected)");
+
+        // A slider keeps its place while an older value comes back from the engine.
+        let contrast = || ui.get_monitor().row_data(4).unwrap();
+        assert_eq!(contrast(), 100);
+        SLIDING.set(true);
+        slide(&ui, 4, 60);
+        assert_eq!(contrast(), 60);
+        config.monitor.contrast = 90;
+        config.monitor.view = latch_shared::MonitorView::Bar;
+        apply_config(&ui, &config);
+        assert_eq!(contrast(), 60);
+        assert_eq!(ui.get_monitor().row_data(0), Some(1));
+        SLID.set(Slid::default());
+        apply_config(&ui, &config);
+        assert_eq!(contrast(), 90);
+
+        // The shortcut changes the view; while a slider is stored that waits for the answer.
+        let shown = || ui.get_monitor().row_data(0).unwrap();
+        VIEW.with_borrow_mut(|view| view.tell(Some(latch_shared::MonitorView::Panel)));
+        follow_view(&ui);
+        assert_eq!(shown(), 1);
+        SLIDING.set(false);
+        follow_view(&ui);
+        assert_eq!(shown(), 2);
     }
 
     #[test]
     fn delete_clears_only_the_optional_shortcuts() {
         for text in ["\u{8}", "\u{7f}"] {
             let none = [false; 4];
-            for field in [OPEN_POPUP, SWITCH_SOURCE] {
+            for field in [OPEN_POPUP, SWITCH_SOURCE, TOGGLE_MONITOR] {
                 assert_eq!(pressed_keys(field, text, none), Ok(Some(String::new())));
             }
             for field in 1..OPEN_POPUP {

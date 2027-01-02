@@ -17,7 +17,7 @@ $saved = @{}; foreach ($name in 'LATCH_PIPE', 'APPDATA', 'LOCALAPPDATA', 'LATCH_
 $env:LATCH_PIPE = '\\.\pipe\latch-test-update'; $env:APPDATA = "$work\appdata"; $env:LOCALAPPDATA = "$work\local"
 $env:LATCH_UPDATE_URL = "http://127.0.0.1:$port/releases.json"; $env:LATCH_TEST_NO_VK_REGISTER = '1'
 @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; overlay_notifications = $false; bitrate_mbps = 47
-   hotkeys = @{ save_replay = 'Ctrl+Alt+Shift+F13'; toggle_recording = 'Ctrl+Alt+Shift+F14'; toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_sidebar = 'Ctrl+Alt+Shift+F16'; screenshot = 'Ctrl+Alt+Shift+F17' } } |
+   hotkeys = @{ save_replay = 'Ctrl+Alt+Shift+F13'; toggle_recording = 'Ctrl+Alt+Shift+F14'; toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_monitor = 'Ctrl+Alt+Shift+F19'; toggle_sidebar = 'Ctrl+Alt+Shift+F16'; screenshot = 'Ctrl+Alt+Shift+F17' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes

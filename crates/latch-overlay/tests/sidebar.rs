@@ -84,7 +84,7 @@ fn fill(ui: &Sidebar) {
         "Main display",
         "Display 1: 3840x2160 (primary)",
     ]));
-    ui.set_notification_types(ModelRc::from([true; 6]));
+    ui.set_notification_types(ModelRc::from([true; 7]));
     ui.set_notification_position(2);
     ui.set_notification_seconds(2);
     ui.set_audio_system(true);
@@ -110,11 +110,17 @@ fn fill(ui: &Sidebar) {
         "V",
         "",
         "",
+        "Alt+R",
     ]));
+    ui.set_monitor(ModelRc::from([2, 2, 0, 13, 100, 80, 0]));
+    ui.set_monitor_least(ModelRc::from([0, 0, 0, 10, 40, 0, 0]));
+    ui.set_monitor_most(ModelRc::from([2, 3, 5, 18, 100, 100, 5]));
+    ui.set_monitor_detail(2);
+    ui.set_monitor_graph(true);
     ui.set_second_model(model(&["Display the game is on"]));
 }
 
-const PAGES: [(i32, &str, &str); 9] = [
+const PAGES: [(i32, &str, &str); 10] = [
     (0, "main", "Latch"),
     (1, "settings", "Settings"),
     (2, "shortcuts", "Shortcuts"),
@@ -124,6 +130,7 @@ const PAGES: [(i32, &str, &str); 9] = [
     (7, "storage", "Storage"),
     (8, "capture", "Capture"),
     (9, "notifications", "Notifications"),
+    (10, "monitor", "Monitor"),
 ];
 
 /// One test: Slint keeps its platform for the thread that set it.
@@ -184,6 +191,12 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     let numbered = done.clone();
     ui.on_pick_seconds(move |index| numbered.borrow_mut().push(format!("seconds {index}")));
     let numbered = done.clone();
+    ui.on_set_monitor(move |setting, value| {
+        numbered
+            .borrow_mut()
+            .push(format!("monitor {setting} {value}"))
+    });
+    let numbered = done.clone();
     ui.on_set_microphone_mode(move |mode| numbered.borrow_mut().push(format!("mic {mode}")));
     let numbered = done.clone();
     ui.on_set_mode(move |mode| numbered.borrow_mut().push(format!("mode {mode}")));
@@ -221,7 +234,7 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     assert!(!window.draw_if_needed(|_| ()) && !window.has_active_animations());
 
     // Tab goes through the main page from top to bottom, and round again.
-    for _ in 0..10 {
+    for _ in 0..11 {
         tab(1);
         key(" ".into());
     }
@@ -235,6 +248,7 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
         "mic 1",
         "mic 2",
         "screenshot",
+        "page 10",
         "page 1",
     ];
     assert_eq!(take(), round);
@@ -408,7 +422,7 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     save(&window, "capture-second-missing");
     ui.set_second_missing(false);
 
-    // Switch source is the last shortcut and can be removed like the one above it.
+    // Switch source and the monitor are the last shortcuts and can be removed like the one above them.
     fill(&ui);
     show_page(1);
     show_page(2);
@@ -416,6 +430,10 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     key(" ".into());
     assert_eq!(ui.get_hotkey_capture(), 8);
     assert!(ui.get_config_note().contains("Delete"));
+    special(Key::Escape);
+    tab(11);
+    key(" ".into());
+    assert_eq!(ui.get_hotkey_capture(), 9);
     special(Key::Escape);
     ui.set_config_note("".into());
 
@@ -455,11 +473,11 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     fill(&ui);
     show_page(9);
     tab(2);
-    for _ in 0..8 {
+    for _ in 0..9 {
         tab(1);
         key(" ".into());
     }
-    let switches: Vec<String> = [1, 2, 20, 21, 22, 23, 24, 25]
+    let switches: Vec<String> = [1, 2, 20, 21, 22, 23, 24, 25, 26]
         .iter()
         .map(|flag| format!("flag {flag} false"))
         .collect();
@@ -495,11 +513,76 @@ fn every_page_works_with_the_keyboard_and_without_an_engine() {
     ui.set_overlay_notifications(false);
     show_page(1);
     show_page(9);
-    tab(10);
+    tab(11);
     key(" ".into());
     tab(1);
     key(" ".into());
-    assert_eq!(take(), ["flag 25 false", "back"]);
+    assert_eq!(take(), ["flag 26 false", "back"]);
+
+    // The monitor from top to bottom: Back, Close, then the controls.
+    fill(&ui);
+    show_page(1);
+    show_page(10);
+    save(&window, "monitor");
+    tab(2);
+    for _ in 0..3 {
+        tab(1);
+        key(" ".into());
+    }
+    assert_eq!(take(), ["monitor 0 0", "monitor 0 1", "monitor 0 2"]);
+    tab(1);
+    key(" ".into());
+    special(Key::Home);
+    special(Key::Return);
+    assert_eq!(take(), ["monitor 1 0"]);
+    tab(1);
+    key(" ".into());
+    assert_eq!(take(), ["flag 12 false"]);
+    for _ in 0..6 {
+        tab(1);
+        key(" ".into());
+    }
+    let places: Vec<String> = (0..6).map(|place| format!("monitor 2 {place}")).collect();
+    assert_eq!(take(), places);
+    for _ in 0..3 {
+        tab(1);
+        special(Key::LeftArrow);
+        special(Key::Home);
+        special(Key::End);
+    }
+    let slid = [
+        "monitor 3 12",
+        "monitor 3 10",
+        "monitor 3 18",
+        "monitor 4 95",
+        "monitor 4 40",
+        "monitor 4 100",
+        "monitor 5 75",
+        "monitor 5 0",
+        "monitor 5 100",
+    ];
+    assert_eq!(take(), slid);
+    tab(1);
+    key(" ".into());
+    assert_eq!(ui.get_hotkey_capture(), 9);
+    special(Key::Escape);
+    ui.set_config_note("".into());
+    tab(12);
+    save(&window, "monitor-focus");
+    show_page(1);
+    show_page(10);
+    tab(18);
+    key(" ".into());
+    assert_eq!(take(), ["flag 13 true"]);
+    // At the lowest detail there is no graph.
+    ui.set_monitor(ModelRc::from([1, 0, 0, 13, 100, 80, 0]));
+    ui.set_monitor_detail(0);
+    show_page(1);
+    show_page(10);
+    save(&window, "monitor-fps-only");
+    tab(7);
+    key(" ".into());
+    assert_eq!(take(), ["monitor 2 0"]);
 
     // The edge towards the game is marked, the one of the screen is not.
     show_page(1);

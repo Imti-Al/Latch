@@ -13,8 +13,8 @@ Two independent halves; the engine never depends on any UI.
 | Part | Crate / binary | Role |
 |---|---|---|
 | Engine | `latch-engine` (`latch-engine.exe`) | Background process. Owns capture, GPU, NVENC, audio, replay buffer, recording, config, hotkeys, tray icon, state. Keeps running when every UI is closed. |
-| Hook | `latch-hook` (`latch_hook.dll`) | x64 DLL injected into a game; D3D11, D3D12 (11On12) and OpenGL (interop) capture publishing into shared keyed-mutex slots (`producer.rs`). Test apps `dx11_target`, `dx12_target`, `gl_target`. |
-| Vulkan layer | `latch-vk-layer` (`latch_vk_layer.dll` + json) | Opt-in implicit Vulkan layer publishing into the same slots. Test app `vk_target`. |
+| Hook | `latch-hook` (`latch_hook.dll`) | x64 DLL injected into a game; D3D11, D3D12 (11On12) and OpenGL (interop) capture publishing into shared keyed-mutex slots (`producer.rs`); frame times and drawing for the performance monitor (s10). Test apps `dx11_target`, `dx12_target`, `gl_target`. |
+| Vulkan layer | `latch-vk-layer` (`latch_vk_layer.dll` + json) | Opt-in implicit Vulkan layer publishing into the same slots; frame times and drawing for the monitor (s10). Test app `vk_target`. |
 | Shared | `latch-shared` | Config types, IPC protocol (control + events), pipe clients (`request`, `subscribe`), injection policy lists (`policy.rs`), settings/target view logic shared by the sidebar and the app (`view.rs`). No Windows-API or FFmpeg dependency, so UIs stay small. |
 | Tray popup | `latch-popup` (`latch-popup.exe`) | Slint popup opened from the tray icon. Pure IPC client. |
 | Quick Controls | `latch-ui` (`latch-ui.exe`) | Slint window. **Prototype, tested and working, frozen**: not polished or extended. |
@@ -53,8 +53,9 @@ test apps stay in `target\release`).
 - **Vulkan (2026-12-22, opt-in `vulkan_layer`, default false):** implicit layer `VK_LAYER_LATCH_capture`
   (`crates/latch-vk-layer`, `latch_vk_layer.dll` + json, uses `ash`). Opt-in because the loader puts an implicit layer
   into every Vulkan process, anti-cheat games included (same unsigned-module risk as injection). The engine registers its
-  own `HKCU\Software\Khronos\Vulkan\ImplicitLayers` value at startup only when enabled and removes only its own value
-  otherwise; games must be restarted after enabling. The layer is pass-through unless the process passes the shared
+  own `HKCU\Software\Khronos\Vulkan\ImplicitLayers` value at startup only when enabled (removing those of other copies of Latch: the loader takes only the first layer of a
+  name) and removes only its own value otherwise; games must be restarted after enabling. The loader ignores `HKCU` for games that run as administrator, and the hook cannot open
+  them either: always WGC, and the status says so. The layer is pass-through unless the process passes the shared
   policy (`latch-shared/src/policy.rs`, also used by `hook_policy.rs`; checked anew at every device, swapchain and start of a capture,
   because anti-cheat may load late). **A running game can be captured (2026-12-26):** in an allowed process every
   device gets `VK_KHR_external_memory_win32` + `VK_KHR_win32_keyed_mutex` and every swapchain `TRANSFER_SRC` if the surface
@@ -100,18 +101,20 @@ test apps stay in `target\release`).
   specific-window and hotkey modes; WGC is the fallback (OBS has none). The hook is **not** injected when:
   1. the exe is excluded (`EXCLUDED`: OBS's `blacklisted_exes` - explorer, Steam, launchers, Chrome, Firefox, Discord,
      Skype, cmd, shell hosts - plus Edge/other browsers, Electron apps, terminals, video players, OBS, NVIDIA overlay);
-  2. anti-cheat is detected: a known protected game (`PROTECTED_GAMES`: Valorant, League of Legends, CS2, CoD,
-     Overwatch, Fortnite), an exe ending `_BE`/`_EAC`, an anti-cheat folder/file beside the exe (`EasyAntiCheat`,
-     `BattlEye`, `start_protected_game.exe`) or an anti-cheat module loaded (`EasyAntiCheat*`, `BEClient*`, XIGNCODE,
-     nProtect). These are captured with WGC, which never touches the process; unlike OBS, Latch has no
-     anti-cheat-compatibility injection;
+  2. anti-cheat is detected (`latch-shared/src/policy.rs`): a protected game by name (`PROTECTED_GAMES`, only those that
+     leave no other evidence: Riot, Valve's VAC games, HoYoverse, Fortnite and others), a loaded anti-cheat module, or an
+     anti-cheat file or folder (`ANTI_CHEAT_FILES`) in the exe's folder or up to five parents, never at or above a library
+     folder, so a neighbouring game does not count. Limits: other VAC games are missed; `hl` and `hl2` also cover the
+     single-player games on those engines. These are captured with WGC, which never touches the process, unless the user lifts this rule for the game (next entry);
+     unlike OBS, Latch has no anti-cheat-compatibility injection;
   3. the process cannot be opened for inspection (protected or more privileged than the engine);
   4. none of `d3d11.dll`, `d3d12.dll`, `opengl32.dll` is loaded, or the process is Vulkan (layer path, never injected,
      even if it also loads opengl32): WGC starts at once.
-  Cost: one `OpenProcess`, one module list (`EnumProcessModulesEx`) and one directory listing per arm; nothing runs in
+  Cost: one `OpenProcess`, one module list (`EnumProcessModulesEx`) and at most six folder listings per arm; nothing runs in
   the background. If a hooked game presents through a swapchain the hook cannot capture, the
-  hook records `E_NOINTERFACE` and the engine falls back to WGC on the first such fault instead of the 5 s timeout. The
-  explicit CLI backend `hook` still obeys rules 1-3 (never into anti-cheat games). Display targets always use WGC. The
+  hook records `E_NOINTERFACE` and the engine falls back to WGC on the first such fault instead of the 5 s timeout. A game that has only
+  presented nothing by then (still loading) is captured by WGC meanwhile; the hook takes over with its first frame, for up to 5 minutes (`Stage::late`), after the checks were made again. The
+  explicit CLI backend `hook` still obeys rules 1-3. Display targets always use WGC. The
   "Fullscreen" target also skips excluded apps when searching (a fullscreen browser is not a game; OBS does the same).
   Before 2026-12-22 the rule was "hook only if the window covers its monitor" (Valheim: hook at 4K, WGC at a 2K window).
   **Validated 2026-12-22.** Real game, packaged build: windowed Valheim at 2560x1440 (window 2582x1496 on the 4K
@@ -123,6 +126,15 @@ test apps stay in `target\release`).
   `-force-d3d12` is not honoured by its Unity build (still D3D11), so no real D3D12 game has been tested. Vulkan and
   OpenGL are script-tested only (above). After a fast fallback `latch_hook.dll` stays in the process
   (it is never unloaded by design) and retries the unsupported swapchain once per backoff interval; negligible.
+- **The hook despite anti-cheat (2026-12-29, off by default, at the user's own risk).** Rule 2, and only that one, is lifted for a game while two switches
+  are on (`EngineConfig::hooks_despite_anti_cheat`): `allow_hook_with_anti_cheat` (app > Capture > Advanced), which alone changes nothing, and
+  `hook_despite_anti_cheat` in the profile of the game (app > Games). Each asks with a warning first, the one of the game with a box to tick, and a game that uses
+  it keeps a label. The game's switch can only be turned on once anti-cheat was found in it (`EngineStatus.protected_programs`: at most 20 programs since the engine
+  started, with the evidence but no folders). When such a capture is armed, the log and `last_error` name the evidence before anything is injected.
+  **Turning either switch off ends the hook's capture at once** (`end_withdrawn_hook`): the recording is saved and a new one started, the replay starts anew, and
+  capture goes on with WGC. The DLL stays in the game, idle, until the game ends.
+  Nothing is hidden from an anti-cheat or worked around: it is the same direct injection as in any game, and an anti-cheat that blocks it leaves WGC. The
+  Vulkan layer decides inside the game, does not know the switches and stays inert there. Script-tested with faked evidence (`policy-check.ps1`); never tried with a protected game.
 - **Anti-cheat: no compatibility injection (decided 2026-12-22).** OBS's "Use anti-cheat compatibility hook" (on by
   default) launches `inject-helper64.exe <dll> 1 <game window thread id>`; the helper loads `graphics-hook64.dll`
   into itself and calls `SetWindowsHookEx(WH_GETMESSAGE, dummy_debug_proc, dll, thread)`, so Windows loads the DLL
@@ -133,7 +145,7 @@ test apps stay in `target\release`).
   anti-cheat vendors. An unsigned `latch_hook.dll` loaded the same way into an Easy Anti-Cheat or BattlEye game would
   be refused or reported, risking kicks or account action, and Vanguard / VAC trusted mode refuse unknown modules
   outright. Ordinary games work with direct injection (Valheim). The path would therefore have no game it could
-  safely be used for, so it is not built; protected games use WGC, which never touches the process. Requirements to
+  safely be used for, so it is not built; protected games use WGC, which never touches the process, by default. Requirements to
   revisit: Authenticode-signed engine, helper and hook DLL (stable, versioned); vendor allow-listing (Epic/EAC,
   BattlEye, Riot, Valve); then the OBS design is directly applicable to Latch (helper exe, exported `WH_GETMESSAGE`
   proc that unhooks itself, DllMain skipping hook installation inside the helper, DLL pinned in the game; shared
@@ -186,7 +198,7 @@ that program counts, at any size. A process whose capture the user stopped, or t
 until it restarts. Script-tested (`tools\automation-check.ps1`); **no real game yet**.
 
 **Game profiles (2026-12-23, `game_profiles`):** optional overrides per executable (`GameProfile` in `latch-shared/src/profile.rs`):
-bitrate, replay length and memory, system audio, microphone and its mode, audio tracks, `capture` and `auto_capture`. A key that is absent
+bitrate, replay length and memory, system audio, microphone and its mode, audio tracks, `capture`, `auto_capture` and `hook_despite_anti_cheat` (above; not optional, `false` by default). A key that is absent
 follows the general settings, also when those change later. `session_options` resolves the target first, then applies the
 profile of that process (`EngineConfig::for_game`), so every way of arming gets it; as with other capture settings, an edit
 applies at the next arm (microphone mode: at once).
@@ -359,13 +371,14 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   untouched; defaults apply until fixed. Read only at engine start. The engine replaces the whole file (pretty JSON,
   every key with its current value; written beside it and renamed, so nobody reads half of it) when a setting is changed over IPC (`SetConfig`, `SetCaptureTarget`), so a hand edit made
   while the engine runs can be overwritten: edit with Latch exited.
-  Keys: `output_directory`, `recording_includes_replay`, `notifications`, `overlay_notifications`, `notification_types{capture,replay,replay_saved,recording,screenshot,problems}`, `notification_position`, `notification_seconds`,
+  Keys: `output_directory`, `recording_includes_replay`, `notifications`, `overlay_notifications`, `notification_types{capture,capture_switched,replay,replay_saved,recording,screenshot,problems}`, `notification_position`, `notification_seconds`,
   `overlay_sidebar`, `sidebar_side` (`left`, `right`), `sidebar_monitor{mode,name}`,
+  `monitor{view,detail,graph,position,text_size,contrast,background,visible_to_capture,fps_without_hook,draw_in_game}`, `status_indicators{recording,replay,microphone,position}` (s10), `allow_hook_with_anti_cheat` (s2),
   `vulkan_layer`, `auto_capture`, `auto_capture_ignore`, `storage_limit_gb`, `bitrate_mbps`, `video_codec`, `capture_target`, `game_profiles[]` (s2; at most 100, one per program),
   `source_switch{second{mode,name,exe},return_with_game,keep_after_game}` (s2; `mode` is `game_display`, `display` with `name` or `window` with `exe`; both switches off by default),
   `replay{mode,duration_seconds,memory_bytes}`, `audio{system,microphone,system_device,microphone_device,microphone_mode,tracks}`,
   `export_audio` (`ask`, `merge`, `separate`; used by the app only), `start_engine_with_app` and `check_for_updates` (used by the app only),
-  `hotkeys{save_replay,toggle_recording,toggle_replay,toggle_sidebar,screenshot,push_to_talk,open_popup,switch_source}` (only `open_popup` and `switch_source` may be empty = no shortcut, their default). Unknown/missing keys use defaults.
+  `hotkeys{save_replay,toggle_recording,toggle_replay,toggle_sidebar,screenshot,push_to_talk,open_popup,switch_source,toggle_monitor}` (only `open_popup`, `switch_source` and `toggle_monitor` may be empty = no shortcut, the default of the first two). Unknown/missing keys use defaults.
 - The app's own state: `%APPDATA%\Latch\app.json`; a favourite is marked in the file itself; a project is `<recording>.mkv.latch` beside its recording; destinations for sharing are in `%APPDATA%\Latch\share.json` (all s8).
 - Engine log (only with `--background`): `%APPDATA%\Latch\engine.log`.
 - Start with Windows: HKCU `Run` value `Latch` = `"<engine exe>" --background`, written via `reg.exe`
@@ -385,12 +398,14 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
 - Commands: `StartCapture{pid,backend}`, `StopCapture`, `SaveReplay`, `StartRecording{include_replay}`,
   `StopRecording`, `TakeScreenshot`, `SetReplayEnabled{enabled}`, `AddMarker{label}`, `SetCaptureTarget{target}`,
   `ListCaptureSources`, `ListAudioDevices`, `SetAutostart{enabled}`, `QueryStatus`, `Shutdown`, `SwitchSource{second}` (answered
-  at once; the change follows with the new source's first picture).
+  at once; the change follows with the new source's first picture), `NextMonitorView` (off, bar, panel; saved), `SetFpsAccess{allowed}` (answered at once; Windows' prompt
+  decides, s10).
 - `EngineStatus`: capturing, recording (+`recording_seconds`), replay_enabled, retained_seconds, replay_bytes,
   encoded_frames, dropped_capture_frames, save_in_progress, capture_backend, executable, capture_target, autostart,
   audio[] (source, device, connected, peak, silent_seconds), last_error (real problems only; notes go to the log),
   last_saved (path of the last replay, recording or screenshot since the engine started; the file may be gone),
-  can_switch_source, second_source (its label while it is captured instead of the game), switching_source (a change waits).
+  can_switch_source, second_source (its label while it is captured instead of the game), switching_source (a change waits),
+  monitor_view (the shortcut changes it while a UI is open), fps_access (`not_allowed`, `sign_in_again`, `allowed`), protected_programs[] (exe, evidence; s2).
 - **Config IPC (2026-12-22):** `GetConfig` returns the engine's settings in `ControlResponse.config`; `SetConfig
   {config}` validates (invalid -> error, nothing changed), saves config.json, stores and applies: notification flags at
   once; hotkeys and `overlay_sidebar` re-registered live on the hotkey thread (combinations that fail to register are
@@ -411,7 +426,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   `Alt+Shift+F10`, screenshot `Alt+F1`. The NVIDIA overlay owns them while it is on: a notification at the engine's start names the ones
   that are taken, and the app offers a Ctrl+Alt preset (`Hotkeys::ctrl_alt`). `open_popup` (none by default, so that it takes no keys from games)
   opens the tray popup at the icon and closes an open one; Delete or Backspace removes it in the app and the sidebar. Requests run on worker threads so a slow arm never blocks the tray.
-  `switch_source` (none by default) switches the source (s2) and is removed the same way.
+  `switch_source` (none by default) switches the source (s2) and is removed the same way, as is `toggle_monitor` (Alt+R, also ShadowPlay's; off, bar, panel; s10).
 - **Tray icon** (engine, same thread's message loop): the app's mark (ring with an arrow head) drawn at the size of the taskbar's
   scaling: grey without a dot = not armed or replay off, green with a small dot = replay armed, red with a large dot =
   recording; tooltip `game · replay M:SS buffered · recording`; re-added if Explorer restarts; a 2 s timer (1 s while the source can switch) polls status
@@ -613,7 +628,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
       `tools\installer.ps1` builds without the ID and packs no file that contains it; every other build on a PC with the file has it. Tests: `LATCH_SHARE_URL` replaces Discord's address, on `http://127.0.0.1:<port>/` only, and `LATCH_SHARE_SIGNIN` names a file that gets the address of the sign-in instead of the browser.
   - *Files in use:* a file is "in use" when Windows refuses DELETE access with full sharing. FFmpeg's writer does not
     share deletion, so a recording in progress cannot be deleted, and the engine needs no extra status field.
-  - *Settings (rebuilt 2026-12-24, `settings.slint`, `settings.rs`):* pages Capture, Games, Audio, Shortcuts, Storage, Appearance and General in groups; cards with name and
+  - *Settings (rebuilt 2026-12-24, `settings.slint`, `settings.rs`):* pages Capture, Games, Audio, Shortcuts, Storage, Appearance, Performance monitor (s10) and General in groups; cards with name and
     explanation left, control right (below it in narrow windows). Everything in `EngineConfig` except the replay mode, plus Start with Windows; disabled with a Start button without an engine.
     - Capture has the second source and the two automatic returns of the source switch (s2), Shortcuts its key.
     - Every change is shown at once and handed to the engine through a queue, one after the other, each on a fresh `GetConfig` copy; if one is refused, the engine's settings are shown again.
@@ -638,7 +653,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   with back arrow. Main view: state card with Save replay, Record, Start / Stop capture (control IPC + status subscription); Instant replay;
   microphone mode (always on, push to talk, off); screenshot; Settings. Settings (via config IPC, fresh copy per edit): Capture (target), Quality and
   replay (quality presets and format, stored at once; bitrate, replay length and memory; pre-roll), Audio (sources, device pickers, live levels, track layout), Shortcuts (key capture, Esc
-  cancels), Storage (folder, storage limit; a typed limit counts only once applied), Notifications, General (side, monitor). Pages scroll when the screen is low (also PageUp, PageDown). Nothing is animated and an
+  cancels), Storage (folder, storage limit; a typed limit counts only once applied), Notifications, General (side, monitor). Monitor beside Settings opens the performance monitor's view, detail, look and shortcut (s10). Pages scroll when the screen is low (also PageUp, PageDown). Nothing is animated and an
   unchanged status draws nothing. Focus: the key scope is
   re-focused on every page change and shortcut capture; if another window takes focus within 750 ms of the sidebar
   activating (a late activation or a game reclaiming focus) and no mouse button was pressed, it takes focus back once, otherwise focus loss closes it.
@@ -656,7 +671,7 @@ Instead of mapping to SDR, HDR captures are recorded as HDR10: 10 bits, BT.2020,
   where they appear (true = own overlay, false = tray balloon). A key missing from config.json takes its code default
   (`#[serde(default)]`: both true); a key present keeps its value. Config files written while the default was false
   (any file the engine re-saved after a capture-target change before 2026-12-22) therefore contain
-  `"overlay_notifications": false` and keep it until edited. `notification_types` has a switch for each of six groups (`NotificationGroup`; app and sidebar > Notifications): a switch only
+  `"overlay_notifications": false` and keep it until edited. `notification_types` has a switch for each of seven groups (`NotificationGroup`; app and sidebar > Notifications): a switch only
   silences what the user sees, overlay or balloon; the push channel always carries everything. A topmost,
   click-through, non-activating GDI window on the tray thread, at `notification_position` of the game's monitor (four corners or top centre, top right by default; beside a docked sidebar),
   hidden after `notification_seconds` (1 to 15, default 3),
@@ -684,8 +699,9 @@ Latch windows by class name **refuse to run while any Latch engine is running** 
 | Script | Covers |
 |---|---|
 | `e2e.ps1` | the packaged build end to end: hook and WGC, replay, recording with pre-roll, restart, re-arm, audio |
-| `policy-check.ps1` | injection policy: which processes get the hook, no injection into an anti-cheat copy or an excluded program |
-| `gl-check.ps1`, `vulkan-check.ps1` | OpenGL hook; Vulkan layer |
+| `policy-check.ps1` | injection policy: which processes get the hook, no injection into an excluded program, into an anti-cheat copy only with both switches, turning them off during a recording |
+| `gl-check.ps1`, `vulkan-check.ps1` | OpenGL hook; Vulkan layer; the monitor drawn in both |
+| `monitor-check.ps1`, `monitor-settings-check.ps1` | performance monitor and status indicators over a test game; their settings and the anti-cheat switches in app and sidebar |
 | `codec-check.ps1`, `hdr-check.ps1` | H.264, HEVC and AV1; HDR to SDR and HDR files |
 | `target-check.ps1`, `foreground-check.ps1` | capture targets |
 | `popup-check.ps1`, `sidebar-check.ps1`, `app-check.ps1`, `overlay-check.ps1`, `tray-check.ps1` | tray popup, sidebar, app, notifications, old tray menu |
@@ -700,3 +716,68 @@ Latch windows by class name **refuse to run while any Latch engine is running** 
 - Valheim, windowed and fullscreen: window, fullscreen, foreground and display targets, separate audio tracks, repeated arming.
 - Rainbow Six Siege X (BattlEye): WGC, as the anti-cheat rule intends.
 - Not tested yet: a real D3D12 game, secondary-monitor and auto-hide taskbars.
+
+## 10. Performance monitor and status indicators (2026-12-29)
+Both off by default. The **monitor** is a bar or a panel (`view`; Alt+R goes off, bar, panel) with one `detail` for both: FPS; FPS details; also CPU and GPU use; everything. The
+**status indicators** are small marks for a running recording (red dot and length, a warning after 5 s without a new picture), instant replay and an open microphone. They
+have a position of their own and join the monitor when both share one. Settings: app > Performance monitor; sidebar > Monitor (without indicators and the FPS permission).
+
+**Parts** (`latch-engine/src/monitor/`; one engine thread, no timer while everything is off):
+
+| Module | Does |
+|---|---|
+| `manager.rs` | the thread: picks the game (the captured one, else a fullscreen one in front that the policy counts as a game), collects values, draws every 0.5 s, chooses game or window |
+| `frames.rs`, `etw.rs` | frame times from the hook or layer; from Windows' event tracing |
+| `sample.rs`, `dlss.rs` | load, temperature and memory; DLSS |
+| `draw.rs` | pictures with Direct2D's software renderer: no graphics device of its own, nothing drawn if nothing changed |
+| `feed.rs`, `window.rs` | hand the pictures to the game; show them in a window |
+| `access.rs` | the right to read event traces |
+
+In the game: `latch-hook/src/frames.rs`, `dlss.rs` and `monitor/` (hand-over, D3D11, D3D12, OpenGL), `latch-vk-layer/src/monitor.rs` (Vulkan).
+
+**In the game or in a window.** Where the hook or the layer is loaded and the policy (s2) still allows it, the pictures are drawn in the game (`draw_in_game`, on by default). The monitor
+alone never injects anything: without a capture through the hook or layer, the window is used. A topmost window makes Windows compose the game's picture, which costs FPS and latency;
+drawing in the game does not. If the hook reports an error or draws nothing for 3 s while the game is in front, the window takes over and the hook is asked again after 10 s, three attempts in all.
+- *Hand-over:* two pictures at most (BGRA, premultiplied, 8 MB together) in `Local\LatchMonitor-{pid}`, with a sequence number that is odd while they change, and the event
+  `Local\LatchMonitorEvent-{pid}`, which also tells the engine that a hook is there. A thread of the hook uploads changed pictures; the thread that presents only draws one
+  rectangle for each and never waits: whatever is not ready is left out of that frame. The pictures go when the engine ends.
+- *D3D11* draws in a device context state of its own, *D3D12* with command lists of its own, each reused only after its fence, on the queue the swapchain was made with (read from the swapchain, else nothing is drawn), *OpenGL* in the game's context with the state
+  restored (details below), *Vulkan* with command buffers of its own; the present then waits for them. Vulkan needs a swapchain that can be drawn on and a graphics queue.
+- *A lost D3D12 device* must not be referred to, or the game cannot create another: a thread of the hook waits on a fence of the device (all go to `UINT64_MAX` when it is lost) and gives up pictures, capture and queue.
+- *OpenGL in detail:* textures and framebuffers of the hook have names counted down from 0x7FFFFEFF where a game may choose names itself (every context that is not core). Where the pixel format says that a
+  swap copies, what the pictures cover is put back after the swap. Nothing is drawn in contexts without error checks (`KHR_no_error`), while transform feedback runs, or while the game's program is deleted,
+  failed to link again or has subroutine uniforms, because it could not be made the current one again unchanged.
+- *Several swapchains:* only the largest counts and is drawn on; a new one of the same window (D3D) replaces it at once, one of the same size after three presents alone, any other after a second of silence.
+- *A Present refused with `DXGI_ERROR_WAS_STILL_DRAWING`* is the same frame again: neither counted nor drawn on twice.
+- *Window:* click-through, never active, topmost, alpha for each pixel. Hidden from other programs' captures unless `visible_to_capture`; what is drawn in the game cannot be hidden from them.
+
+**Recordings do not contain it:** in the game it is drawn after the capture's copy, and Windows' capture of a game window does not see other windows. While Windows' capture runs (WGC, a display),
+the monitor uses the window even if a hook from before is in the game. Exception: display captures with `visible_to_capture`.
+
+**HDR.** The pictures have sRGB codes; shaders convert them for scRGB and HDR10 targets with white at Windows' SDR brightness of the display (203 nits for HDR10 if unknown). DXGI does not
+tell whether 10 bits are HDR10, so the engine passes on what it found for the capture (s3 "HDR to SDR"); Vulkan names its colour space. sRGB targets are blended in codes like any other, in Vulkan
+in linear light. OpenGL is always SDR (float back buffers are refused).
+
+**Values.** Only what is on screen is measured: view and detail decide, once a second on a thread of its own with low priority. While the game is minimised or
+another program on the same display is in front, nothing is measured, and the thread only looks every 2 s whether it is back.
+
+| Value | Source |
+|---|---|
+| FPS, frame time (last second); average, 1 % and 0.1 % low (mean of the slowest frames, last 60 s); graph and longest frame (last 10 s) | present times, below. Gaps over 1 s are pauses; the statistics start anew when the game comes back to the front |
+| GPU load, clock, temperature, power, VRAM | NVML, part of NVIDIA's driver; missing on other cards |
+| VRAM of the game | the Windows graphics kernel (`D3DKMT`), else PDH; also tells which card the game uses |
+| CPU load, busiest core | PDH "Processor Utility", as Task Manager |
+| RAM, RAM of the game | `GlobalMemoryStatusEx`, private working set |
+| DLSS | version of the loaded libraries; mode, preset, sizes and frame generation from detours in the game's `_nvngx.dll`, set only for "Full details" and not in Vulkan games. Real game: Red Dead Redemption 2 (D3D12, DLSS 2.2.10), mode and sizes right; preset and frame generation not seen in a game yet |
+
+- *Frame ring:* hook and layer write the time of each present of the main swapchain into `Local\LatchFrames-{pid}` (4096 entries, API and size of the picture), apart from the capture's
+  `SharedControl`. `wanted` says whether anybody reads: 0 = nothing is written, `WANTED_FRAMES`, or `WANTED_DLSS` for DLSS too. If the reader ends without clearing it, a thread of the hook does.
+- *FPS without the hook* (`fps_without_hook`, off by default): present events of DXGI, D3D9 and the graphics kernel, 0.2 to 0.4 s late. Their streams are never added up, because the kernel
+  sees the others' frames again. The session opens with the engine, because some anti-cheats block later ones, and has no events until a value is wanted.
+- *The permission* is membership in the Windows group "Performance Log Users": one administrator prompt, then signing out and in. It lets every program of the user read event traces; the app says so. What
+  runs elevated is Windows' own `net.exe`, never a program of Latch: Latch is installed where any program of the user can write, so a replaced file would get administrator rights. Latch takes the
+  user out again only if it added them.
+
+Checked: unit tests; scripts `monitor-check.ps1` (window, drawing in D3D11 and D3D12, a refused Present, indicators), `monitor-settings-check.ps1`, `gl-check.ps1` and `vulkan-check.ps1` (drawing in OpenGL and Vulkan).
+Cost in a real game (Valheim D3D11, 4K, 2027-01-01, full detail): drawn in the game -0.4 % FPS for the bar and -1.0 % for the panel, no more while recording; as a window -1.1 %, in an earlier prototype up to -3.7 % and
+about 3.8 ms more latency. Drawn in D3D12 in Red Dead Redemption 2 too (2027-01-02, cost not measured). Not tested: Vulkan and OpenGL in real games, DLSS frame generation.

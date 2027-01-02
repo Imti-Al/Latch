@@ -70,6 +70,9 @@ pub struct SessionOptions {
     pub window: Option<isize>,
     pub talk: TalkRule,
     pub backend: Backend,
+    /// `EngineConfig::hooks_despite_anti_cheat` when this capture was armed. Turning it off ends a
+    /// capture that needs it; the idle hook stays loaded until the game ends.
+    pub hook_despite_anti_cheat: bool,
     pub audio: AudioProfile,
     pub codec: VideoCodec,
     /// Record HDR pictures as HDR.
@@ -124,6 +127,10 @@ pub struct Shared {
     hdr: bool,
     bitrate: u32,
     pub audio_status: Mutex<Vec<AudioSourceStatus>>,
+    /// `Input::game_is_hdr10`, for the monitor in the game.
+    pub hdr10_game: AtomicBool,
+    /// The hook is used although the game has anti-cheat: ends when the user takes that back.
+    pub despite_anti_cheat: AtomicBool,
     pub last_error: Mutex<Option<String>>,
     replay_pressure_reported: AtomicBool,
     stop: AtomicBool,
@@ -266,6 +273,15 @@ impl Shared {
             }
             self.force_idr.store(true, Ordering::Release);
         }
+    }
+
+    /// A microphone is connected and its sound goes into the recording at this moment.
+    pub fn microphone_open(&self) -> bool {
+        self.audio_status.lock().is_ok_and(|audio| {
+            audio
+                .iter()
+                .any(|source| source.source == "microphone" && source.connected)
+        }) && TalkRule::decode(self.talk.load(Ordering::Relaxed)).open()
     }
 
     pub fn replay_enabled(&self) -> bool {
@@ -497,7 +513,7 @@ impl Session {
     }
 
     pub fn start(options: SessionOptions) -> Result<Self, String> {
-        let (pid, source, window) = (options.pid, options.source, options.window);
+        let (pid, source) = (options.pid, options.source);
         if pid == std::process::id() {
             return Err("refusing to capture the Latch engine itself".into());
         }
@@ -527,6 +543,8 @@ impl Session {
             codec: options.codec,
             hdr: options.hdr,
             bitrate: options.bitrate,
+            hdr10_game: AtomicBool::new(false),
+            despite_anti_cheat: AtomicBool::new(false),
             audio_status: Mutex::new(Vec::new()),
             last_error: Mutex::new(None),
             replay_pressure_reported: AtomicBool::new(false),
@@ -544,10 +562,8 @@ impl Session {
         });
         let (ready_sender, ready) = sync_channel(1);
         let worker = shared.clone();
-        let backend = options.backend;
-        let audio = options.audio;
         let handle = std::thread::spawn(move || {
-            let result = run(&worker, pid, source, window, backend, audio, &ready_sender);
+            let result = run(&worker, options, &ready_sender);
             if let Err(error) = &result {
                 worker.report(error.clone());
                 let _ = ready_sender.try_send(Err(error.clone()));
@@ -815,6 +831,9 @@ impl Video {
     ) -> Result<(), String> {
         let frame = texture;
         let texture = &self.input.prepare(self.encoder.d3d(), frame)?;
+        if let Some(hdr10) = self.input.game_is_hdr10() {
+            self.shared.hdr10_game.store(hdr10, Ordering::Relaxed);
+        }
         if self.shared.screenshot_wanted.swap(false, Ordering::AcqRel)
             && let Some(sender) = self
                 .shared
@@ -962,26 +981,36 @@ impl Video {
 
 fn run(
     shared: &Arc<Shared>,
-    pid: u32,
-    source: Source,
-    window: Option<isize>,
-    backend: Backend,
-    audio: AudioProfile,
+    options: SessionOptions,
     ready: &SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
+    let SessionOptions {
+        pid,
+        source,
+        window,
+        backend,
+        hook_despite_anti_cheat: despite,
+        audio,
+        ..
+    } = options;
     let choice = match (source, backend) {
         // A display has no process to hook.
         (Source::Monitor(_), _) | (_, Backend::Wgc) => None,
-        // Explicit hook (CLI): still never into an anti-cheat game, an excluded app, or Vulkan.
-        (_, Backend::Hook) => {
-            crate::hook_policy::may_hook(pid, &shared.executable)
-                .map_err(|reason| format!("hook refused: {reason}"))?;
-            Some(crate::hook_policy::GameBackend::Hook)
-        }
+        // Explicit hook (CLI): the same rules for anti-cheat games and excluded apps, and never Vulkan.
+        (_, Backend::Hook) => Some(
+            crate::hook_policy::may_hook(pid, &shared.executable, despite)
+                .map_err(|reason| format!("hook refused: {reason}"))?,
+        ),
         // D3D hook first; Vulkan uses its layer only when enabled and present. Otherwise WGC.
         (Source::Window(_), Backend::Auto) => {
-            match crate::hook_policy::decide(pid, &shared.executable, crate::vk_layer::enabled()) {
+            let layer = crate::vk_layer::enabled();
+            match crate::hook_policy::decide(pid, &shared.executable, layer, despite) {
                 Ok(choice) => Some(choice),
+                // The user can change this one, so it is shown and not only logged.
+                Err(reason) if reason.contains(crate::hook_policy::NO_ACCESS) => {
+                    shared.report(format!("using WGC: {reason}"));
+                    None
+                }
                 Err(reason) => {
                     eprintln!("capture: using WGC: {reason}");
                     None
@@ -989,9 +1018,34 @@ fn run(
             }
         }
     };
-    if let Some(choice) = choice {
+    let mut late = None;
+    if let Some(crate::hook_policy::Decision {
+        backend: choice,
+        accepted,
+    }) = choice
+    {
+        // Before the attempt: the log must have it even if the game does not survive it.
+        if let Some(evidence) = accepted {
+            shared.despite_anti_cheat.store(true, Ordering::Relaxed);
+            shared.report(format!(
+                "using the game hook in {} although it has anti-cheat ({evidence}), as set for this game; this can lead to a ban",
+                shared.executable
+            ));
+        }
         match run_hook(shared, pid, source, choice, backend, audio.clone(), ready) {
             Ok(()) => return Ok(()),
+            // Games can take minutes to load before they present.
+            Err(error)
+                if backend == Backend::Auto
+                    && shared.info.get().is_none()
+                    && choice == crate::hook_policy::GameBackend::Hook
+                    && crate::hook_capture::is_waiting(pid) =>
+            {
+                shared.note(format_args!(
+                    "{error}; using WGC until the game can be captured directly"
+                ));
+                late = Some(stage::LateHook::new(despite));
+            }
             Err(error) if backend == Backend::Auto && shared.info.get().is_none() => {
                 let name = if choice == crate::hook_policy::GameBackend::VulkanLayer {
                     "Vulkan layer"
@@ -1003,7 +1057,7 @@ fn run(
             Err(error) => return Err(error),
         }
     }
-    run_wgc(shared, source, window, backend, audio, ready)
+    run_wgc(shared, source, window, backend, late, audio, ready)
 }
 
 fn run_hook(
@@ -1067,6 +1121,7 @@ fn run_wgc(
     source: Source,
     window: Option<isize>,
     backend: Backend,
+    late: Option<stage::LateHook>,
     audio: AudioProfile,
     ready: &SyncSender<Result<(), String>>,
 ) -> Result<(), String> {
@@ -1078,6 +1133,7 @@ fn run_wgc(
     let input = Input::new(source, Origin::Wgc, display);
     let video = Arc::new(Mutex::new(start_video(shared, d3d, input, None, size)?));
     let audio_workers = start_audio(shared, audio, &*video.lock().map_err(|_| "video lock")?)?;
+    crate::monitor::leave_game();
     stage::start_wgc(&mut wgc, &video, stage::FIRST)?;
     shared.set_backend("wgc");
     if !wgc.min_update_interval {
@@ -1085,8 +1141,10 @@ fn run_wgc(
     }
     let _ = ready.try_send(Ok(()));
     let game = Game::new(shared.pid, source, backend, None);
-    let result =
-        Stage::new(shared, video, Feed::wgc(wgc, source, window, display), game).run(audio_workers);
+    let feed = Feed::wgc(wgc, source, window, display);
+    let result = Stage::new(shared, video, feed, game)
+        .wait_for_hook(late)
+        .run(audio_workers);
     crate::stats::report();
     result
 }

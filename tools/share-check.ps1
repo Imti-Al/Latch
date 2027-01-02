@@ -20,7 +20,7 @@ $env:APPDATA = "$work\appdata"
 @{ output_directory = $out; auto_capture = $false; notifications = $false; overlay_notifications = $false
    audio = @{ system = $true; microphone = $false }
    hotkeys = @{ save_replay = 'Ctrl+Alt+Shift+F13'; toggle_recording = 'Ctrl+Alt+Shift+F14'
-                toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_sidebar = 'Ctrl+Alt+Shift+F16' } } |
+                toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_monitor = 'Ctrl+Alt+Shift+F19'; toggle_sidebar = 'Ctrl+Alt+Shift+F16' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 
 $stem = 'beta_2026-01-04_03-04-05_Replay'

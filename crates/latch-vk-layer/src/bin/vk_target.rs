@@ -3,8 +3,11 @@
 //! `--offscreen` first creates an instance that cannot present and keeps it; `--d3d11` loads
 //! Direct3D 11. `--present-d3d11` presents with Direct3D 11 instead of Vulkan, beside the offscreen
 //! instance, or with `--surface` beside one that could present. `--recreate N` replaces the swapchain
-//! every N seconds, `--api10` asks for Vulkan 1.0. The longest frame is printed at the end: a capture
-//! that starts in the middle must not stall the app.
+//! every N seconds, with `--resize` in a window of another size, `--api10` asks for Vulkan 1.0.
+//! `--unorm`, `--scrgb` and `--pq` choose another swapchain format than sRGB, `--no-attachment` leaves
+//! COLOR_ATTACHMENT out of its usage. `--compute` presents from a queue without graphics,
+//! `--immediate` without waiting for the display. The longest frame and the time spent in
+//! vkQueuePresentKHR are printed at the end: a capture that starts in the middle must not stall the app.
 
 use std::io::Write;
 use std::time::{Duration, Instant};
@@ -198,7 +201,11 @@ fn run() -> Result<(), String> {
             let _ = std::io::stdout().flush();
             return present_d3d11(window, seconds);
         }
-        let instance_extensions = [c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
+        let mut instance_extensions =
+            vec![c"VK_KHR_surface".as_ptr(), c"VK_KHR_win32_surface".as_ptr()];
+        if has("--scrgb") || has("--pq") {
+            instance_extensions.push(c"VK_EXT_swapchain_colorspace".as_ptr());
+        }
         let instance = entry
             .create_instance(
                 &vk::InstanceCreateInfo::default()
@@ -263,8 +270,22 @@ fn run() -> Result<(), String> {
         let family = instance
             .get_physical_device_queue_family_properties(physical)
             .iter()
-            .position(|properties| properties.queue_flags.contains(vk::QueueFlags::GRAPHICS))
-            .ok_or("no Vulkan graphics queue")? as u32;
+            .enumerate()
+            .position(|(family, properties)| {
+                let graphics = properties.queue_flags.contains(vk::QueueFlags::GRAPHICS);
+                let compute = properties.queue_flags.contains(vk::QueueFlags::COMPUTE);
+                if has("--compute") {
+                    let presents = surface_query.get_physical_device_surface_support(
+                        physical,
+                        family as u32,
+                        surface,
+                    );
+                    compute && !graphics && presents.unwrap_or(false)
+                } else {
+                    graphics
+                }
+            })
+            .ok_or("no such Vulkan queue")? as u32;
         if delay != 0 {
             std::thread::sleep(Duration::from_secs(delay));
         }
@@ -300,17 +321,23 @@ fn run() -> Result<(), String> {
         let format = formats
             .iter()
             .copied()
-            .find(|format| format.format == vk::Format::B8G8R8A8_SRGB)
+            .find(|format| {
+                let srgb = vk::ColorSpaceKHR::SRGB_NONLINEAR;
+                let (wanted, space) = if has("--unorm") {
+                    (vk::Format::B8G8R8A8_UNORM, srgb)
+                } else if has("--scrgb") {
+                    let linear = vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT;
+                    (vk::Format::R16G16B16A16_SFLOAT, linear)
+                } else if has("--pq") {
+                    let pq = vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+                    (vk::Format::A2B10G10R10_UNORM_PACK32, pq)
+                } else {
+                    (vk::Format::B8G8R8A8_SRGB, srgb)
+                };
+                format.format == wanted && format.color_space == space
+            })
             .or_else(|| formats.first().copied())
             .ok_or("no Vulkan surface format")?;
-        let extent = if capabilities.current_extent.width != u32::MAX {
-            capabilities.current_extent
-        } else {
-            vk::Extent2D {
-                width: 640,
-                height: 360,
-            }
-        };
         let image_count =
             (capabilities.min_image_count + 1)
                 .max(2)
@@ -321,6 +348,13 @@ fn run() -> Result<(), String> {
                 });
         // Without TRANSFER_SRC, like most games: adding it is the layer's job.
         let create_swapchain = |old: vk::SwapchainKHR| {
+            let mut extent = surface_query
+                .get_physical_device_surface_capabilities(physical, surface)
+                .map_err(vk_error)?
+                .current_extent;
+            if extent.width == u32::MAX {
+                (extent.width, extent.height) = (640, 360);
+            }
             swapchain_functions
                 .create_swapchain(
                     &vk::SwapchainCreateInfoKHR::default()
@@ -330,14 +364,20 @@ fn run() -> Result<(), String> {
                         .image_color_space(format.color_space)
                         .image_extent(extent)
                         .image_array_layers(1)
-                        .image_usage(
+                        .image_usage(if has("--no-attachment") {
+                            vk::ImageUsageFlags::TRANSFER_DST
+                        } else {
                             vk::ImageUsageFlags::COLOR_ATTACHMENT
-                                | vk::ImageUsageFlags::TRANSFER_DST,
-                        )
+                                | vk::ImageUsageFlags::TRANSFER_DST
+                        })
                         .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                         .pre_transform(capabilities.current_transform)
                         .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-                        .present_mode(vk::PresentModeKHR::FIFO)
+                        .present_mode(if has("--immediate") {
+                            vk::PresentModeKHR::IMMEDIATE
+                        } else {
+                            vk::PresentModeKHR::FIFO
+                        })
                         .clipped(true)
                         .old_swapchain(old),
                     None,
@@ -345,7 +385,11 @@ fn run() -> Result<(), String> {
                 .map_err(vk_error)
         };
         let mut swapchain = create_swapchain(vk::SwapchainKHR::null())?;
-        eprintln!("vk_target swapchain-ready");
+        eprintln!(
+            "vk_target swapchain-ready format={} space={}",
+            format.format.as_raw(),
+            format.color_space.as_raw()
+        );
         if present_delay != 0 {
             std::thread::sleep(Duration::from_secs(present_delay));
         }
@@ -382,9 +426,18 @@ fn run() -> Result<(), String> {
         let mut frame = 0u64;
         let (mut last_present, mut longest) = (Instant::now(), Duration::ZERO);
         let mut created = Instant::now();
+        let mut large = false;
+        let mut present_times = Vec::with_capacity(1 << 20);
         while started.elapsed().as_secs() < seconds {
             if recreate.is_some_and(|every| created.elapsed() >= every) {
                 device.device_wait_idle().map_err(vk_error)?;
+                if has("--resize") {
+                    large = !large;
+                    let (width, height) = if large { (960, 540) } else { (640, 360) };
+                    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+                    SetWindowPos(window, None, 0, 0, width, height, flags)
+                        .map_err(|error| error.to_string())?;
+                }
                 let old = swapchain;
                 swapchain = create_swapchain(old)?;
                 swapchain_functions.destroy_swapchain(old, None);
@@ -484,6 +537,7 @@ fn run() -> Result<(), String> {
             let present_waits = [rendered];
             let present_swapchains = [swapchain];
             let indices = [index];
+            let presenting = Instant::now();
             let result = swapchain_functions.queue_present(
                 queue,
                 &vk::PresentInfoKHR::default()
@@ -491,6 +545,7 @@ fn run() -> Result<(), String> {
                     .swapchains(&present_swapchains)
                     .image_indices(&indices),
             );
+            let present_time = presenting.elapsed();
             if let Err(error) = result {
                 return Err(vk_error(error));
             }
@@ -503,6 +558,7 @@ fn run() -> Result<(), String> {
             // The first second is the app's own start.
             if started.elapsed() > Duration::from_secs(1) {
                 longest = longest.max(last_present.elapsed());
+                present_times.push(present_time);
             }
             last_present = Instant::now();
         }
@@ -517,9 +573,24 @@ fn run() -> Result<(), String> {
         surface_query.destroy_surface(surface, None);
         instance.destroy_instance(None);
         let _ = DestroyWindow(window);
+        present_times.sort_unstable();
+        let micros = |time: Duration| time.as_secs_f64() * 1e6;
+        let count = present_times.len().max(1);
+        let at = |part: usize| {
+            micros(
+                present_times
+                    .get(count * part / 1000)
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        };
         eprintln!(
-            "vk_target presents={frame} external_memory_fn={external_memory} longest_frame_ms={}",
-            longest.as_millis()
+            "vk_target presents={frame} external_memory_fn={external_memory} longest_frame_ms={} present_us mean={:.1} median={:.1} p99.9={:.1} worst={:.1}",
+            longest.as_millis(),
+            micros(present_times.iter().sum()) / count as f64,
+            at(500),
+            at(999),
+            micros(present_times.last().copied().unwrap_or_default())
         );
     }
     Ok(())

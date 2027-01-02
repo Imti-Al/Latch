@@ -19,7 +19,7 @@ $env:APPDATA = "$work\appdata"
 @{ output_directory = "$work\out"; auto_capture = $false; notifications = $false; overlay_notifications = $false; overlay_sidebar = $true; sidebar_monitor = @{ mode = 'focused' }
    audio = @{ system = $false; microphone = $false }
    hotkeys = @{ save_replay = 'Ctrl+Alt+Shift+F13'; toggle_recording = 'Ctrl+Alt+Shift+F14'
-                toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_sidebar = 'Ctrl+Alt+Shift+F16' } } |
+                toggle_replay = 'Ctrl+Alt+Shift+F15'; toggle_monitor = 'Ctrl+Alt+Shift+F19'; toggle_sidebar = 'Ctrl+Alt+Shift+F16' } } |
     ConvertTo-Json -Depth 4 | Set-Content -Encoding ascii "$work\appdata\Latch\config.json"
 
 Add-Type -Namespace SB -Name W -MemberDefinition @"

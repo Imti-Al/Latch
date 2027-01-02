@@ -22,13 +22,14 @@ const SIZES: [(InterfaceSize, &str); 3] = [
 /// Left by 1280 x 720 at 150 %, less a title bar of 31 and a task bar of 48.
 const LEAST_SCREEN: (f32, f32) = (853.0, 401.0);
 
-const PAGES: [(i32, &str); 8] = [
+const PAGES: [(i32, &str); 9] = [
     (1, "capture"),
     (5, "games"),
     (2, "audio"),
     (3, "shortcuts"),
     (8, "storage"),
     (7, "appearance"),
+    (11, "monitor"),
     (9, "notifications"),
     (4, "general"),
 ];
@@ -222,6 +223,193 @@ fn the_share_dialog_fits_and_closes_with_the_keyboard() {
         &folder,
     );
     let _ = std::fs::remove_dir_all(sample.parent().unwrap());
+}
+
+#[test]
+fn the_monitor_page_and_the_questions_about_the_hook() {
+    if let Some(folder) = std::env::var_os("LATCH_TEST_LOOK") {
+        return monitor_and_hook(folder.into());
+    }
+    let folder = std::env::temp_dir().join(format!("latch-look-monitor-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("Latch")).unwrap();
+    std::fs::create_dir_all(folder.join("out")).unwrap();
+    apart("the_monitor_page_and_the_questions_about_the_hook", &folder);
+}
+
+fn monitor_and_hook(folder: PathBuf) {
+    let look = Look {
+        page: Page::open(),
+        folder,
+    };
+    look.configure(&look.folder.join("out"));
+    settings::connect(&look.ui);
+    let ui = &look.ui;
+    let page = ui.global::<Settings>();
+    let config = |hook: bool| {
+        let mut config = EngineConfig {
+            allow_hook_with_anti_cheat: hook,
+            ..Default::default()
+        };
+        config.monitor.view = latch_shared::MonitorView::Panel;
+        config.status_indicators.recording = true;
+        config.status_indicators.replay = true;
+        for exe in ["Ironvale.exe", "Pinewood.exe"] {
+            config.game_profiles.push(latch_shared::GameProfile {
+                exe: exe.into(),
+                ..Default::default()
+            });
+        }
+        config
+    };
+    let status = |access| latch_shared::EngineStatus {
+        fps_access: access,
+        protected_programs: vec![latch_shared::ProtectedProgram {
+            exe: "ironvale".into(),
+            evidence: "file EasyAntiCheat".into(),
+        }],
+        ..Default::default()
+    };
+    let show = |config: EngineConfig| {
+        // A change before this one fails without an engine, and must not do so later on.
+        look.until("the last change is answered", |_| settings::idle());
+        crate::STATUS.set(Some(status(latch_shared::FpsAccess::NotAllowed)));
+        crate::show_status(ui);
+        settings::pretend(ui, config);
+    };
+
+    look.size(1160.0, 1320.0, 1.0);
+    show(config(false));
+    ui.invoke_navigate(11);
+    look.save("monitor");
+    walk(&look, "monitor");
+    // Off at the lowest detail, where there is no graph.
+    page.invoke_set_monitor(1, 0);
+    look.save("monitor-fps-only");
+    for (access, name) in [
+        (latch_shared::FpsAccess::SignInAgain, "sign-in"),
+        (latch_shared::FpsAccess::Allowed, "allowed"),
+    ] {
+        settings::show_status(ui, Some(&status(access)));
+        look.save(&format!("monitor-{name}"));
+    }
+
+    // An engine that refuses, here none at all, leaves the switch off and says why.
+    show(config(false));
+    ui.set_notice("".into());
+    page.invoke_set_fps_access(true);
+    look.until("the refusal", |_| !ui.get_notice().is_empty());
+    assert!(!page.get_fps_without_hook());
+
+    // The setting is found although its card is closed.
+    show(config(false));
+    ui.invoke_navigate(1);
+    look.save("hook-closed");
+    page.invoke_search("anti-cheat allow".into());
+    page.invoke_open_result(0);
+    look.settle();
+    assert!(page.get_advanced() && ui.get_page() == 1);
+    look.save("hook-found");
+    let width = ui.window().size().width as usize;
+    let stops = |count: usize| -> Vec<_> {
+        (0..count)
+            .map(|_| {
+                let before = look.settle();
+                look.press(Key::Tab);
+                ring(&before, &look.settle(), width)
+            })
+            .collect()
+    };
+    // Cancel has the keyboard: Enter changes nothing.
+    page.invoke_set_hook_with_anti_cheat(true);
+    look.save("hook-question");
+    assert!(page.get_asking() && page.get_asks_for_hook());
+    let round = stops(4);
+    assert!(round[0].is_some() && round[0] != round[1]);
+    assert_eq!(round[..2], round[2..], "Tab stays in the question");
+    look.key(Key::Return);
+    assert!(!page.get_asking() && !page.get_hook_with_anti_cheat());
+    page.invoke_set_hook_with_anti_cheat(true);
+    look.settle();
+    look.key(Key::Tab);
+    look.key(Key::Return);
+    assert!(!page.get_asking() && page.get_hook_with_anti_cheat());
+    look.save("hook-allowed");
+
+    show(config(true));
+    ui.invoke_navigate(5);
+    page.invoke_open_game(1);
+    look.save("hook-game-without-anti-cheat");
+    assert!(!page.get_hook().possible);
+    page.invoke_set_game_hook(true);
+    assert!(!page.get_asking(), "nothing to allow");
+    page.invoke_close_game();
+    page.invoke_open_game(0);
+    look.save("hook-game-off");
+    page.invoke_set_game_hook(true);
+    look.save("hook-game-question");
+    // Without the tick there is only Cancel, and Enter on it changes nothing.
+    let round = stops(4);
+    assert!(round[0].is_some() && round[0] != round[1]);
+    assert_eq!(round[..2], round[2..], "Tab stays in the question");
+    look.key(Key::Return);
+    assert!(!page.get_asking() && !page.get_hook().on);
+    page.invoke_set_game_hook(true);
+    look.settle();
+    look.key(Key::Tab);
+    look.key(" ");
+    look.save("hook-game-ticked");
+    assert!(page.get_asking());
+    look.key(Key::Tab);
+    look.key(Key::Tab);
+    look.key(Key::Return);
+    assert!(!page.get_asking() && page.get_hook().on && page.get_hook().used);
+    // There is no engine to keep the change.
+    let hooked = || {
+        let mut config = config(true);
+        config.game_profiles[0].hook_despite_anti_cheat = true;
+        config
+    };
+    show(hooked());
+    look.save("hook-game-on");
+    page.invoke_close_game();
+    look.save("hook-games");
+    ui.invoke_navigate(1);
+    page.set_advanced(true);
+    look.save("hook-allowed-used");
+    ui.invoke_navigate(5);
+    page.invoke_open_game(0);
+    page.invoke_set_game_hook(false);
+    assert!(!page.get_hook().on && !page.get_asking());
+    look.settle();
+    // The tick is not remembered.
+    show(config(true));
+    page.invoke_set_game_hook(true);
+    look.settle();
+    look.key(Key::Tab);
+    look.key(Key::Tab);
+    look.key(Key::Return);
+    assert!(!page.get_hook().on);
+    look.key(Key::Escape);
+
+    for (size, name) in SIZES {
+        look.appearance(size, Colours::BlueGrey);
+        let mut config = config(true);
+        config.appearance.size = size;
+        show(config);
+        look.size(ui.get_least_width(), ui.get_least_height(), 1.0);
+        ui.invoke_navigate(1);
+        page.invoke_set_hook_with_anti_cheat(true);
+        look.save(&format!("min-{name}-hook-question"));
+        look.key(Key::Escape);
+        ui.invoke_navigate(5);
+        page.invoke_open_game(0);
+        page.invoke_set_game_hook(true);
+        look.save(&format!("min-{name}-hook-game-question"));
+        look.key(Key::Escape);
+        look.size(ui.get_least_width(), 1400.0, 1.0);
+        ui.invoke_navigate(11);
+        look.save(&format!("tall-{name}-monitor"));
+    }
 }
 
 /// Never copies: that would replace the user's clipboard.
